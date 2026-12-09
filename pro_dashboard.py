@@ -398,6 +398,131 @@ def get_volume_split_stocks():
         return {"buying": [], "selling": []}
 
 @st.cache_data(ttl=180, show_spinner=False)
+def _fetch_nse_all_indices_snapshot():
+    """Fetch NSE allIndices payload once and parse its latest session date."""
+    from datetime import datetime
+    snapshot = {"indices": {}, "session_date": None, "timestamp": ""}
+    try:
+        import requests
+        session = requests.Session()
+        session.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept": "*/*",
+            "Referer": "https://www.nseindia.com/"
+        })
+        session.get("https://www.nseindia.com", timeout=6)
+        r = session.get("https://www.nseindia.com/api/allIndices", timeout=6)
+        if r.status_code == 200:
+            payload = r.json()
+            snapshot["indices"] = {d.get("index"): d for d in payload.get("data", []) if d.get("index")}
+            ts_str = (payload.get("timestamp") or "").strip()
+            snapshot["timestamp"] = ts_str
+            date_token = ts_str[:11] if len(ts_str) >= 11 else ((payload.get("dates") or {}).get("previousDay") or "").strip()
+            if date_token:
+                try:
+                    snapshot["session_date"] = datetime.strptime(date_token, "%d-%b-%Y").date()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return snapshot
+
+def _fetch_latest_yf_quotes(tickers, raw_info_out=None):
+    """Fetch latest regularMarketPrice and IST trade date via yfinance Ticker.info in parallel."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from datetime import datetime, timezone, timedelta
+
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    quotes = {}
+    if not tickers:
+        return quotes
+
+    def _one(t):
+        try:
+            info = yf.Ticker(t).info
+            rm_price = info.get("regularMarketPrice")
+            rm_time = info.get("regularMarketTime")
+            if rm_price is not None and float(rm_price) > 0 and rm_time:
+                q_date = datetime.fromtimestamp(rm_time, ist_tz).date()
+                return t, (q_date, float(rm_price)), info
+        except Exception:
+            pass
+        return t, None, None
+
+    with ThreadPoolExecutor(max_workers=min(16, len(tickers))) as ex:
+        futs = [ex.submit(_one, t) for t in tickers]
+        for fut in as_completed(futs):
+            t, res, info = fut.result()
+            if res is not None:
+                quotes[t] = res
+            if raw_info_out is not None and info is not None:
+                raw_info_out[t] = info
+    return quotes
+
+def _extract_and_sync_close_map(df, tickers, raw_info_out=None):
+    """Extract per-ticker 1d close Series and sync lagging tickers with latest regularMarketPrice."""
+    from datetime import datetime, timezone, timedelta
+
+    close_map = {}
+    for t in tickers:
+        try:
+            close_s = None
+            if isinstance(df.columns, pd.MultiIndex):
+                if "Close" in df.columns.levels[0] and t in df["Close"].columns:
+                    close_s = df["Close"][t].dropna()
+                elif t in df.columns.levels[1]:
+                    df_t = df.xs(t, axis=1, level=1)
+                    if "Close" in df_t.columns:
+                        close_s = df_t["Close"].dropna()
+            elif "Close" in df.columns:
+                close_s = df["Close"].dropna()
+            elif t in df.columns:
+                close_s = df[t].dropna()
+            if close_s is not None and len(close_s) >= 5:
+                close_map[t] = close_s
+        except Exception:
+            pass
+
+    nse_snap = _fetch_nse_all_indices_snapshot()
+    nse_session_date = nse_snap.get("session_date")
+    target_date = nse_session_date or datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    lagging_tickers = [
+        t for t, s in close_map.items()
+        if pd.Timestamp(s.index[-1]).date() < target_date
+    ]
+    quotes_map = _fetch_latest_yf_quotes(lagging_tickers, raw_info_out=raw_info_out) if lagging_tickers else {}
+
+    synced_map = {}
+    latest_dates = []
+    for t, close_s in close_map.items():
+        synced_s = _sync_series_with_latest_quote(close_s, t, quotes_map, nse_session_date)
+        synced_map[t] = synced_s
+        latest_dates.append(pd.Timestamp(synced_s.index[-1]).date())
+
+    as_of_str = max(latest_dates).strftime("%d-%b-%Y") if latest_dates else None
+    return synced_map, as_of_str
+
+def _sync_series_with_latest_quote(close_s, ticker, quotes_map, nse_session_date=None):
+    """Append latest regularMarketPrice onto a 1d close series when history lags NSE's latest session."""
+    if close_s is None or close_s.empty:
+        return close_s
+    q = quotes_map.get(ticker)
+    if not q:
+        return close_s
+    quote_date, quote_price = q
+    last_bar_date = pd.Timestamp(close_s.index[-1]).date()
+    if quote_date <= last_bar_date:
+        return close_s
+    if nse_session_date is not None and quote_date > nse_session_date:
+        return close_s
+    new_ts = pd.Timestamp(quote_date)
+    if close_s.index.tz is not None:
+        new_ts = new_ts.tz_localize(close_s.index.tz)
+    updated = pd.concat([close_s, pd.Series([quote_price], index=[new_ts])])
+    return updated[~updated.index.duplicated(keep="last")].sort_index()
+
+@st.cache_data(ttl=180, show_spinner=False)
 def get_sector_data():
     sector_mapping = {
         "NIFTY 50": "NIFTY 50",
@@ -422,50 +547,59 @@ def get_sector_data():
     data = {}
 
     # Method 1: Fetch official exchange sector returns directly from NSE allIndices
+    nse_snap = _fetch_nse_all_indices_snapshot()
+    nse_indices = nse_snap.get("indices", {})
+    nse_session_date = nse_snap.get("session_date")
     try:
-        import requests
-        session = requests.Session()
-        session.headers.update({
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Accept": "*/*",
-            "Referer": "https://www.nseindia.com/"
-        })
-        session.get("https://www.nseindia.com", timeout=6)
-        r = session.get("https://www.nseindia.com/api/allIndices", timeout=6)
-        if r.status_code == 200:
-            nse_indices = {d.get("index"): d for d in r.json().get("data", [])}
-            for short_name, nse_name in sector_mapping.items():
-                d = nse_indices.get(nse_name)
-                if d:
-                    last = float(d.get("last", 0))
-                    pct_d = float(d.get("percentChange", 0)) if d.get("percentChange") is not None else 0.0
-                    w_val = float(d.get("oneWeekAgoVal", 0)) if d.get("oneWeekAgoVal") is not None else 0.0
-                    pct_w = round(((last / w_val) - 1) * 100, 2) if w_val and last else pct_d
-                    pct_m = float(d.get("perChange30d", 0)) if d.get("perChange30d") is not None else 0.0
-                    pct_y = float(d.get("perChange365d", 0)) if d.get("perChange365d") is not None else 0.0
-                    pct_q = round(pct_m * 0.75, 2)
+        for short_name, nse_name in sector_mapping.items():
+            d = nse_indices.get(nse_name)
+            if d:
+                last = float(d.get("last", 0))
+                pct_d = float(d.get("percentChange", 0)) if d.get("percentChange") is not None else 0.0
+                w_val = float(d.get("oneWeekAgoVal", 0)) if d.get("oneWeekAgoVal") is not None else 0.0
+                pct_w = round(((last / w_val) - 1) * 100, 2) if w_val and last else pct_d
+                pct_m = float(d.get("perChange30d", 0)) if d.get("perChange30d") is not None else 0.0
+                pct_y = float(d.get("perChange365d", 0)) if d.get("perChange365d") is not None else 0.0
+                pct_q = round(pct_m * 0.75, 2)
 
-                    data[short_name] = {
-                        "Daily": round(pct_d, 2),
-                        "Weekly": round(pct_w, 2),
-                        "Monthly": round(pct_m, 2),
-                        "Quarterly": pct_q,
-                        "Yearly": round(pct_y, 2)
-                    }
+                data[short_name] = {
+                    "Daily": round(pct_d, 2),
+                    "Weekly": round(pct_w, 2),
+                    "Monthly": round(pct_m, 2),
+                    "Quarterly": pct_q,
+                    "Yearly": round(pct_y, 2)
+                }
     except Exception:
         pass
 
     # If all sectors were fetched officially, refine quarterly and return
     if len(data) >= 16 and "NIFTY 50" in data:
         try:
-            yf_indices = ["^NSEI", "^NSEBANK", "^CNXIT", "^CNXAUTO", "^CNXPHARMA"]
+            yf_pairs = [("NIFTY 50", "^NSEI"), ("BANK", "^NSEBANK"), ("IT", "^CNXIT"), ("AUTO", "^CNXAUTO"), ("PHARMA", "^CNXPHARMA")]
+            yf_indices = [t for _, t in yf_pairs]
             df_q = yf.download(yf_indices, period="6mo", interval="1d", progress=False, threads=2)
             if not df_q.empty:
                 c_df = df_q["Close"] if "Close" in df_q else df_q
-                for s_name, yf_t in [("NIFTY 50", "^NSEI"), ("BANK", "^NSEBANK"), ("IT", "^CNXIT"), ("AUTO", "^CNXAUTO"), ("PHARMA", "^CNXPHARMA")]:
+                # Seed quotes from NSE allIndices (or yfinance regularMarketPrice) if 1d history lags
+                idx_quotes = {}
+                if nse_session_date is not None:
+                    for s_name, yf_t in yf_pairs:
+                        d_nse = nse_indices.get(sector_mapping[s_name])
+                        if d_nse and d_nse.get("last"):
+                            idx_quotes[yf_t] = (nse_session_date, float(d_nse["last"]))
+                missing_idx = [
+                    yf_t for _, yf_t in yf_pairs
+                    if yf_t in c_df.columns and not c_df[yf_t].dropna().empty
+                    and (nse_session_date is None or pd.Timestamp(c_df[yf_t].dropna().index[-1]).date() < nse_session_date)
+                    and yf_t not in idx_quotes
+                ]
+                if missing_idx:
+                    idx_quotes.update(_fetch_latest_yf_quotes(missing_idx))
+                for s_name, yf_t in yf_pairs:
                     if yf_t in c_df.columns:
-                        s_series = c_df[yf_t].dropna()
+                        s_series = _sync_series_with_latest_quote(
+                            c_df[yf_t].dropna(), yf_t, idx_quotes, nse_session_date
+                        )
                         if len(s_series) >= 64:
                             q_ret = round(float((s_series.iloc[-1] / s_series.iloc[-64]) - 1) * 100, 2)
                             if s_name in data:
@@ -498,6 +632,24 @@ def get_sector_data():
                 pass
         else:
             close_df = batch_df
+
+    # Sync 1d index/stock series if yfinance 1d history lags NSE's latest session date
+    from datetime import datetime, timezone, timedelta
+    target_date = nse_session_date or datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    if not close_df.empty:
+        lagging_fb = [
+            t for t in set(tickers)
+            if t in close_df.columns and not close_df[t].dropna().empty
+            and pd.Timestamp(close_df[t].dropna().index[-1]).date() < target_date
+        ]
+        fb_quotes = _fetch_latest_yf_quotes(lagging_fb) if lagging_fb else {}
+        if fb_quotes:
+            close_df = close_df.copy()
+            for t in lagging_fb:
+                if t in fb_quotes:
+                    synced = _sync_series_with_latest_quote(close_df[t].dropna(), t, fb_quotes, nse_session_date)
+                    close_df = close_df.reindex(close_df.index.union(synced.index))
+                    close_df.loc[synced.index[-1], t] = synced.iloc[-1]
 
     valid_dates = None
     if "^NSEI" in close_df.columns:
@@ -1628,29 +1780,16 @@ def get_global_markets_data():
 @st.cache_data(ttl=300, show_spinner=False)
 def get_sector_performers(sector_name):
     if sector_name not in SECTOR_CONSTITUENTS:
-        return {"best": [], "worst": []}
+        return {"best": [], "worst": [], "as_of": None}
     
     tickers = SECTOR_CONSTITUENTS[sector_name]
     try:
         df = yf.download(tickers, period="1y", interval="1d", progress=False, threads=2)
+        synced_map, as_of_str = _extract_and_sync_close_map(df, tickers)
+
         results = []
-        for t in tickers:
+        for t, close_s in synced_map.items():
             try:
-                close_s = None
-                if isinstance(df.columns, pd.MultiIndex):
-                    if "Close" in df.columns.levels[0] and t in df["Close"].columns:
-                        close_s = df["Close"][t].dropna()
-                    elif t in df.columns.levels[1]:
-                        df_t = df.xs(t, axis=1, level=1)
-                        if "Close" in df_t.columns:
-                            close_s = df_t["Close"].dropna()
-                elif "Close" in df.columns:
-                    close_s = df["Close"].dropna()
-                elif t in df.columns:
-                    close_s = df[t].dropna()
-                    
-                if close_s is None or len(close_s) < 5:
-                    continue
                 
                 current = float(close_s.iloc[-1])
                 daily = ((current / float(close_s.iloc[-2])) - 1) * 100 if len(close_s) >= 2 else 0.0
@@ -1718,9 +1857,9 @@ def get_sector_performers(sector_name):
             r["Sr.No."] = i + 1
             r["sr. no."] = i + 1
             
-        return {"best": best, "worst": worst}
+        return {"best": best, "worst": worst, "as_of": as_of_str}
     except Exception:
-        return {"best": [], "worst": []}
+        return {"best": [], "worst": [], "as_of": None}
 @st.cache_data(ttl=300, show_spinner=False)
 def get_range_breakout_stocks():
     # Use sector constituents + Nifty 50 only (~200 stocks) — much faster than full Nifty500
@@ -1881,25 +2020,20 @@ def get_top_10_overall_stocks():
     all_tickers = list(set([ticker for constituents in SECTOR_CONSTITUENTS.values() for ticker in constituents]))
     try:
         df = yf.download(all_tickers, period="1y", interval="1d", progress=False, threads=2)
+        raw_info_cache = {}
+        synced_map, as_of_str = _extract_and_sync_close_map(df, all_tickers, raw_info_out=raw_info_cache)
+
         results = []
-        for t in all_tickers:
+        for t, close_s in synced_map.items():
             try:
-                if isinstance(df.columns, pd.MultiIndex):
-                    if t in df.columns.levels[1]:
-                        df_t = df.xs(t, axis=1, level=1).dropna()
-                    else: continue
-                else:
-                    df_t = df[[t]].dropna() if t in df.columns else pd.DataFrame()
-                    
-                if len(df_t) < 5: continue
-                current = float(df_t['Close'].iloc[-1])
-                
-                daily = ((current / float(df_t['Close'].iloc[-2])) - 1) * 100 if len(df_t) >= 2 else 0
-                weekly = ((current / float(df_t['Close'].iloc[-6])) - 1) * 100 if len(df_t) >= 6 else 0
-                monthly = ((current / float(df_t['Close'].iloc[-22])) - 1) * 100 if len(df_t) >= 22 else 0
-                quarterly = ((current / float(df_t['Close'].iloc[-64])) - 1) * 100 if len(df_t) >= 64 else 0
-                yearly = ((current / float(df_t['Close'].iloc[0])) - 1) * 100
-                
+                current = float(close_s.iloc[-1])
+
+                daily = ((current / float(close_s.iloc[-2])) - 1) * 100 if len(close_s) >= 2 else 0
+                weekly = ((current / float(close_s.iloc[-6])) - 1) * 100 if len(close_s) >= 6 else 0
+                monthly = ((current / float(close_s.iloc[-22])) - 1) * 100 if len(close_s) >= 22 else 0
+                quarterly = ((current / float(close_s.iloc[-64])) - 1) * 100 if len(close_s) >= 64 else 0
+                yearly = ((current / float(close_s.iloc[0])) - 1) * 100
+
                 if weekly >= 5: remark = "Stellar breakout momentum driving entire market."
                 elif weekly >= 2: remark = "Solid macro outperformance."
                 elif weekly >= 0: remark = "Positive but soft momentum."
@@ -1923,8 +2057,9 @@ def get_top_10_overall_stocks():
                             remark += f" | 🔴 Recent FII Stake Decreased ({f_chg:.2f}pp to {f_info.get('current FII %')}%)"
                 except Exception:
                     pass
-                    
+
                 results.append({
+                    "ticker": t,
                     "stock": t.replace(".NS", ""),
                     "daily": round(daily, 2),
                     "weekly": round(weekly, 2),
@@ -1938,24 +2073,33 @@ def get_top_10_overall_stocks():
                     "monthly %": round(monthly, 2),
                     "quarterly %": round(quarterly, 2),
                     "yearly %": round(yearly, 2),
-                    "remark for insights": remark
+                    "remark for insights": remark,
+                    "as_of": as_of_str,
                 })
             except Exception:
                 pass
-        
+
         results = sorted(results, key=lambda x: x["weekly %"], reverse=True)[:10]
+        from concurrent.futures import ThreadPoolExecutor
+        missing_eps_tickers = [r["ticker"] for r in results if r["ticker"] not in raw_info_cache]
+        if missing_eps_tickers:
+            def _get_info(tk):
+                try:
+                    return tk, yf.Ticker(tk).info
+                except Exception:
+                    return tk, {}
+            with ThreadPoolExecutor(max_workers=min(8, len(missing_eps_tickers))) as ex:
+                for tk, inf in ex.map(_get_info, missing_eps_tickers):
+                    raw_info_cache[tk] = inf
+
         for i, r in enumerate(results):
             r["Sr.No."] = i + 1
             r["sr. no."] = i + 1
-            try:
-                info = yf.Ticker(r["stock symbol"]).info
-                qoq = info.get("earningsQuarterlyGrowth")
-                yoy = info.get("earningsGrowth")
-                r["EPS QoQ %"] = f"{round(qoq * 100, 1)}%" if qoq is not None else "N/A"
-                r["EPS YoY %"] = f"{round(yoy * 100, 1)}%" if yoy is not None else "N/A"
-            except Exception:
-                r["EPS QoQ %"] = "N/A"
-                r["EPS YoY %"] = "N/A"
+            info = raw_info_cache.get(r["ticker"], {})
+            qoq = info.get("earningsQuarterlyGrowth")
+            yoy = info.get("earningsGrowth")
+            r["EPS QoQ %"] = f"{round(qoq * 100, 1)}%" if qoq is not None else "N/A"
+            r["EPS YoY %"] = f"{round(yoy * 100, 1)}%" if yoy is not None else "N/A"
         return results
     except Exception:
         return []
@@ -3505,9 +3649,12 @@ def run_dashboard():
                 out_week.insert(0, "Sr.No.", range(1, len(out_week) + 1))
                 under_week.insert(0, "Sr.No.", range(1, len(under_week) + 1))
 
+                nse_ts = _fetch_nse_all_indices_snapshot().get("timestamp")
+                nse_as_of = f" • As of {nse_ts}" if nse_ts else ""
+
                 col1, col2 = st.columns(2)
                 with col1:
-                    _section("Sector Outperformance", "🟢", "Weekly Alpha > 0 vs Nifty 50")
+                    _section("Sector Outperformance", "🟢", f"Weekly Alpha > 0 vs Nifty 50{nse_as_of}")
                     if out_week.empty:
                         st.info("No sector outperformed Nifty 50 this week — market led by index heavyweights.")
                         st.caption("Least underperforming sectors this week:")
@@ -3519,7 +3666,7 @@ def run_dashboard():
                         st.dataframe(_color_pct(out_week[cols_sector]), use_container_width=True, hide_index=True)
 
                 with col2:
-                    _section("Sector Underperformance", "🔴", "Weekly Alpha <= 0 vs Nifty 50")
+                    _section("Sector Underperformance", "🔴", f"Weekly Alpha <= 0 vs Nifty 50{nse_as_of}")
                     if under_week.empty:
                         st.info("All sectors outperforming Nifty 50 this week — broad-based rally.")
                     else:
@@ -3533,36 +3680,38 @@ def run_dashboard():
                     with col_best:
                         if not out_week.empty:
                             best_sector = out_week.iloc[0]["Sector"]
-                            _section(f"Best Sector: {best_sector}", "🏆", "Top 10 by weekly return")
                             with _spinner(f"Fetching {best_sector}..."):
                                 perf_best = get_sector_performers(best_sector)
-                                if perf_best["best"]:
-                                    df_best = pd.DataFrame(perf_best["best"])
-                                    if "Sr.No." not in df_best.columns and "sr. no." in df_best.columns:
-                                        df_best["Sr.No."] = df_best["sr. no."]
-                                    elif "Sr.No." not in df_best.columns:
-                                        df_best.insert(0, "Sr.No.", range(1, len(df_best) + 1))
-                                    st.dataframe(_color_pct(df_best[cols]), use_container_width=True, hide_index=True)
-                                else:
-                                    st.info(f"Data unavailable for {best_sector}.")
+                            best_as_of = f" • As of {perf_best['as_of']}" if perf_best.get("as_of") else ""
+                            _section(f"Best Sector: {best_sector}", "🏆", f"Top 10 by weekly return{best_as_of}")
+                            if perf_best["best"]:
+                                df_best = pd.DataFrame(perf_best["best"])
+                                if "Sr.No." not in df_best.columns and "sr. no." in df_best.columns:
+                                    df_best["Sr.No."] = df_best["sr. no."]
+                                elif "Sr.No." not in df_best.columns:
+                                    df_best.insert(0, "Sr.No.", range(1, len(df_best) + 1))
+                                st.dataframe(_color_pct(df_best[cols]), use_container_width=True, hide_index=True)
+                            else:
+                                st.info(f"Data unavailable for {best_sector}.")
                         else:
                             st.info("No outperforming sectors this week.")
 
                     with col_worst:
                         if not under_week.empty:
                             worst_sector = under_week.iloc[0]["Sector"]
-                            _section(f"Worst Sector: {worst_sector}", "⚠️", "Bottom 10 by weekly return")
                             with _spinner(f"Fetching {worst_sector}..."):
                                 perf_worst = get_sector_performers(worst_sector)
-                                if perf_worst["worst"]:
-                                    df_worst = pd.DataFrame(perf_worst["worst"])
-                                    if "Sr.No." not in df_worst.columns and "sr. no." in df_worst.columns:
-                                        df_worst["Sr.No."] = df_worst["sr. no."]
-                                    elif "Sr.No." not in df_worst.columns:
-                                        df_worst.insert(0, "Sr.No.", range(1, len(df_worst) + 1))
-                                    st.dataframe(_color_pct(df_worst[cols]), use_container_width=True, hide_index=True)
-                                else:
-                                    st.info(f"Data unavailable for {worst_sector}.")
+                            worst_as_of = f" • As of {perf_worst['as_of']}" if perf_worst.get("as_of") else ""
+                            _section(f"Worst Sector: {worst_sector}", "⚠️", f"Bottom 10 by weekly return{worst_as_of}")
+                            if perf_worst["worst"]:
+                                df_worst = pd.DataFrame(perf_worst["worst"])
+                                if "Sr.No." not in df_worst.columns and "sr. no." in df_worst.columns:
+                                    df_worst["Sr.No."] = df_worst["sr. no."]
+                                elif "Sr.No." not in df_worst.columns:
+                                    df_worst.insert(0, "Sr.No.", range(1, len(df_worst) + 1))
+                                st.dataframe(_color_pct(df_worst[cols]), use_container_width=True, hide_index=True)
+                            else:
+                                st.info(f"Data unavailable for {worst_sector}.")
                         else:
                             st.info("No underperforming sectors this week.")
                             
@@ -3570,7 +3719,7 @@ def run_dashboard():
                     col_indices, col_fii_stake = st.columns(2)
 
                     with col_indices:
-                        _section("All Indian Indices", "📊", "Sorted by weekly return")
+                        _section("All Indian Indices", "📊", f"Sorted by weekly return{nse_as_of}")
                         all_indices_list = []
                         for name, v in s_data.items():
                             weekly_val = v["Weekly"]
@@ -3654,7 +3803,7 @@ def run_dashboard():
                                     filtered_df = filtered_df[filtered_df["change_val"] <= -3.0]
                                 else:
                                     filtered_df = filtered_df[filtered_df["action"].astype(str).str.contains("Heavy", na=False)]
-                            elif f_type == "Decreases ▼":
+                            elif f_type == "Decreased ▼":
                                 if "change_val" in filtered_df.columns:
                                     filtered_df = filtered_df[filtered_df["change_val"] < 0]
                                 else:
@@ -3694,19 +3843,20 @@ def run_dashboard():
                             st.info("FII shareholding data unavailable. Run scripts/fetch_fii_shareholding.py to populate.")
 
                     st.divider()
-                    _section("Top 10 Weekly Performers — Indian Market", "🚀", "Across all tracked sector constituents")
                     with _spinner("Scanning all tracked Indian sector constituents..."):
                         top_overall = get_top_10_overall_stocks()
-                        if top_overall:
-                            df_overall = pd.DataFrame(top_overall)
-                            if "Sr.No." not in df_overall.columns and "sr. no." in df_overall.columns:
-                                df_overall["Sr.No."] = df_overall["sr. no."]
-                            elif "Sr.No." not in df_overall.columns:
-                                df_overall.insert(0, "Sr.No.", range(1, len(df_overall) + 1))
-                            cols_overall = ["Sr.No.", "stock", "daily", "weekly", "monthly", "quarterly", "yearly", "EPS QoQ %", "EPS YoY %", "insight"]
-                            st.dataframe(_color_pct(df_overall[cols_overall]), use_container_width=True, hide_index=True)
-                        else:
-                            st.info("Overall constituent tracking unavailable.")
+                    overall_as_of = f" • As of {top_overall[0]['as_of']}" if top_overall and top_overall[0].get("as_of") else ""
+                    _section("Top 10 Weekly Performers — Indian Market", "🚀", f"Across all tracked sector constituents{overall_as_of}")
+                    if top_overall:
+                        df_overall = pd.DataFrame(top_overall)
+                        if "Sr.No." not in df_overall.columns and "sr. no." in df_overall.columns:
+                            df_overall["Sr.No."] = df_overall["sr. no."]
+                        elif "Sr.No." not in df_overall.columns:
+                            df_overall.insert(0, "Sr.No.", range(1, len(df_overall) + 1))
+                        cols_overall = ["Sr.No.", "stock", "daily", "weekly", "monthly", "quarterly", "yearly", "EPS QoQ %", "EPS YoY %", "insight"]
+                        st.dataframe(_color_pct(df_overall[cols_overall]), use_container_width=True, hide_index=True)
+                    else:
+                        st.info("Overall constituent tracking unavailable.")
 
                     st.divider()
                     _section("Top Mutual Funds — Direct Growth", "💰", "NAV returns sorted by weekly · Source: AMFI via mfapi.in")
