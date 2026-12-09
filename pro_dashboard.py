@@ -637,19 +637,23 @@ def get_sector_data():
     from datetime import datetime, timezone, timedelta
     target_date = nse_session_date or datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
     if not close_df.empty:
-        lagging_fb = [
-            t for t in set(tickers)
+        # Sync all lagging tickers in download_tickers (indices + constituents) so
+        # constituent-fallback sectors don't get flagged as stale vs ^NSEI on cloud IPs.
+        fb_candidates = [
+            t for t in download_tickers
             if t in close_df.columns and not close_df[t].dropna().empty
             and pd.Timestamp(close_df[t].dropna().index[-1]).date() < target_date
         ]
-        fb_quotes = _fetch_latest_yf_quotes(lagging_fb) if lagging_fb else {}
+        fb_quotes = _fetch_latest_yf_quotes(fb_candidates) if fb_candidates else {}
         if fb_quotes:
             close_df = close_df.copy()
-            for t in lagging_fb:
+            for t in fb_candidates:
                 if t in fb_quotes:
                     synced = _sync_series_with_latest_quote(close_df[t].dropna(), t, fb_quotes, nse_session_date)
-                    close_df = close_df.reindex(close_df.index.union(synced.index))
-                    close_df.loc[synced.index[-1], t] = synced.iloc[-1]
+                    new_ts = synced.index[-1]
+                    if new_ts not in close_df.index:
+                        close_df = close_df.reindex(close_df.index.union([new_ts]))
+                    close_df.loc[new_ts, t] = synced.iloc[-1]
 
     valid_dates = None
     if "^NSEI" in close_df.columns:
