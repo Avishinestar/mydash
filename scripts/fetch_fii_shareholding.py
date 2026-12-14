@@ -148,36 +148,41 @@ def scrape_fii_screens():
                     slug = a["href"].split("/")[2].upper()
                     comp_name = a.get_text(strip=True) or (tds[1] if len(tds) > 1 else slug)
                     mcap = 0.0
-                    if mcap_idx and len(tds) > mcap_idx and tds[mcap_idx]:
+                    if mcap_idx is not None and len(tds) > mcap_idx and tds[mcap_idx]:
                         try:
                             mcap = float(tds[mcap_idx].replace(",", ""))
                         except ValueError:
                             pass
                     chg = None
-                    if chg_idx and len(tds) > chg_idx and tds[chg_idx]:
+                    if chg_idx is not None and len(tds) > chg_idx and tds[chg_idx]:
                         try:
                             chg = float(tds[chg_idx].replace("%", "").replace(",", ""))
                         except ValueError:
                             pass
                     fii = None
-                    if fii_idx and len(tds) > fii_idx and tds[fii_idx]:
+                    if fii_idx is not None and len(tds) > fii_idx and tds[fii_idx]:
                         try:
                             fii = float(tds[fii_idx].replace("%", "").replace(",", ""))
                         except ValueError:
                             pass
 
                     if chg is not None and chg != 0:
-                        if slug not in all_found or (fii is not None and all_found[slug].get("current FII %") is None):
+                        existing = all_found.get(slug)
+                        if existing is None or (fii is not None and not existing.get("has_fii")):
                             curr_fii = fii if fii is not None else 0.0
                             prev_fii = round(curr_fii - chg, 2)
+                            best_mcap = mcap if mcap > 0 else (existing.get("market_cap", 0.0) if existing else 0.0)
                             all_found[slug] = {
                                 "company": slug,
                                 "name": comp_name,
-                                "market_cap": mcap,
+                                "market_cap": best_mcap,
                                 "current_fii": curr_fii,
                                 "prev_fii": prev_fii,
                                 "change": chg,
+                                "has_fii": fii is not None,
                             }
+                        elif existing is not None and mcap > 0 and existing.get("market_cap", 0.0) == 0.0:
+                            existing["market_cap"] = mcap
                 page += 1
             except Exception as e:
                 print(f"  Warning on {name} p.{page}: {e}")

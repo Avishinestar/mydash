@@ -317,7 +317,7 @@ def get_volume_split_stocks():
                 vol_day = float(row['Volume'])
                 prev_close = float(prev_row['Close'])
 
-                if h == l or vol_day == 0:
+                if h == l or vol_day == 0 or prev_close <= 0:
                     continue
 
                 day_buy_vol  = vol_day * (c - l) / (h - l)
@@ -550,16 +550,27 @@ def get_sector_data():
     nse_snap = _fetch_nse_all_indices_snapshot()
     nse_indices = nse_snap.get("indices", {})
     nse_session_date = nse_snap.get("session_date")
+    def _safe_float(val, default=0.0):
+        if val is None:
+            return default
+        s = str(val).replace(",", "").strip()
+        if not s or s in ("-", "NA", "N/A"):
+            return default
+        try:
+            return float(s)
+        except ValueError:
+            return default
+
     try:
         for short_name, nse_name in sector_mapping.items():
             d = nse_indices.get(nse_name)
             if d:
-                last = float(d.get("last", 0))
-                pct_d = float(d.get("percentChange", 0)) if d.get("percentChange") is not None else 0.0
-                w_val = float(d.get("oneWeekAgoVal", 0)) if d.get("oneWeekAgoVal") is not None else 0.0
-                pct_w = round(((last / w_val) - 1) * 100, 2) if w_val and last else pct_d
-                pct_m = float(d.get("perChange30d", 0)) if d.get("perChange30d") is not None else 0.0
-                pct_y = float(d.get("perChange365d", 0)) if d.get("perChange365d") is not None else 0.0
+                last = _safe_float(d.get("last"), 0.0)
+                pct_d = _safe_float(d.get("percentChange"), 0.0)
+                w_val = _safe_float(d.get("oneWeekAgoVal"), 0.0)
+                pct_w = round(((last / w_val) - 1) * 100, 2) if w_val > 0 and last > 0 else pct_d
+                pct_m = _safe_float(d.get("perChange30d"), 0.0)
+                pct_y = _safe_float(d.get("perChange365d"), 0.0)
                 pct_q = round(pct_m * 0.75, 2)
 
                 data[short_name] = {
@@ -580,6 +591,8 @@ def get_sector_data():
             df_q = yf.download(yf_indices, period="6mo", interval="1d", progress=False, threads=2)
             if not df_q.empty:
                 c_df = df_q["Close"] if "Close" in df_q else df_q
+                if isinstance(c_df, pd.Series):
+                    c_df = c_df.to_frame(name=yf_indices[0])
                 # Seed quotes from NSE allIndices (or yfinance regularMarketPrice) if 1d history lags
                 idx_quotes = {}
                 if nse_session_date is not None:
@@ -731,6 +744,7 @@ def get_stock_data_weekly():
 @st.cache_data(ttl=1790, show_spinner=False)
 def get_dhamala_stocks(tickers):
     import requests
+    from datetime import datetime
     from concurrent.futures import ThreadPoolExecutor, as_completed
     data = yf.download(tickers, period="5d", progress=False, threads=2)
     if data.empty:
@@ -741,11 +755,19 @@ def get_dhamala_stocks(tickers):
     
     for ticker in tickers:
         try:
-            col_data = closes[ticker].dropna()
+            if isinstance(closes, pd.DataFrame):
+                if ticker not in closes.columns:
+                    continue
+                col_data = closes[ticker].dropna()
+            elif isinstance(closes, pd.Series):
+                col_data = closes.dropna()
+            else:
+                continue
             if len(col_data) >= 2:
-                curr_close = col_data.iloc[-1]
-                prev_close = col_data.iloc[-2]
-                
+                curr_close = float(col_data.iloc[-1])
+                prev_close = float(col_data.iloc[-2])
+                if prev_close <= 0:
+                    continue
                 pct_change = (curr_close / prev_close) - 1
                 
                 if pct_change >= 0.03:
@@ -777,17 +799,18 @@ def get_dhamala_stocks(tickers):
         cand["category"] = cap_category
         
         try:
-            hist = yf.download(ticker, period="1y", progress=False)
+            hist = yf.Ticker(ticker).history(period="1y")
             if not hist.empty and len(hist) >= 14:
                 import ta
                 import pandas as pd
                 close_series = hist['Close'].iloc[:, 0] if isinstance(hist['Close'], pd.DataFrame) else hist['Close']
+                close_series = close_series.dropna()
                 rsi_d = ta.momentum.RSIIndicator(close_series, window=14).rsi().iloc[-1]
                 curr_price = close_series.iloc[-1]
                 
-                dma_200 = close_series.rolling(window=200).mean().iloc[-1] if len(hist) >= 200 else None
+                dma_200 = close_series.rolling(window=200).mean().iloc[-1] if len(close_series) >= 200 else None
                 
-                hist_w = close_series.resample('W').last()
+                hist_w = close_series.resample('W').last().dropna()
                 rsi_w = ta.momentum.RSIIndicator(hist_w, window=14).rsi().iloc[-1] if len(hist_w) >= 14 else None
                 
                 flags = []
@@ -807,10 +830,22 @@ def get_dhamala_stocks(tickers):
             news_data = resp.json()
             news_list = []
             for item in news_data[:3]:
+                pub = item.get("published", "")
+                if isinstance(pub, (int, float)):
+                    pub_str = datetime.fromtimestamp(pub).strftime('%Y-%m-%d %H:%M')
+                else:
+                    pub_str = str(pub)
+                item_link = item.get("link")
+                if not item_link:
+                    story = item.get("storyPath", "")
+                    if story:
+                        item_link = f"https://www.tradingview.com{story}"
+                    else:
+                        item_link = f"https://in.tradingview.com/symbols/NSE-{symbol_no_ns}/news/"
                 news_list.append({
                     "title": item.get("title", ""),
-                    "link": item.get("link", ""),
-                    "published": item.get("published", "")
+                    "link": item_link,
+                    "published": pub_str
                 })
             cand["news"] = news_list
         except Exception:
@@ -896,17 +931,19 @@ def get_us_market_levels():
                 if len(close) >= 2:
                     curr = float(close.iloc[-1])
                     prev = float(close.iloc[-2])
-                    diff = curr - prev
-                    pct = (diff / prev) * 100.0
-                    sign = "+" if diff >= 0 else ""
-                    color = "#00e676" if diff >= 0 else "#ff5252"
-                    res["S&P 500"] = f"{curr:,.2f}<div style='font-size:12px;font-weight:600;color:{color};margin-top:2px;'>{sign}{diff:,.2f} ({sign}{pct:.2f}%)</div>"
+                    if prev > 0:
+                        diff = curr - prev
+                        pct = (diff / prev) * 100.0
+                        sign = "+" if diff >= 0 else ""
+                        color = "#00e676" if diff >= 0 else "#ff5252"
+                        res["S&P 500"] = f"{curr:,.2f}<div style='font-size:12px;font-weight:600;color:{color};margin-top:2px;'>{sign}{diff:,.2f} ({sign}{pct:.2f}%)</div>"
                     
                     # ATH
                     ath = float(close.max())
-                    dist = ((curr - ath) / ath) * 100.0
-                    d_color = "#00e676" if dist >= -2.0 else ("#fbbf24" if dist >= -6.0 else "#ff5252")
-                    res["S&P % to ATH"] = f"{dist:.2f}%<div style='font-size:11px;font-weight:600;color:{d_color};margin-top:2px;'>ATH: {ath:,.0f}</div>"
+                    if ath > 0:
+                        dist = ((curr - ath) / ath) * 100.0
+                        d_color = "#00e676" if dist >= -2.0 else ("#fbbf24" if dist >= -6.0 else "#ff5252")
+                        res["S&P % to ATH"] = f"{dist:.2f}%<div style='font-size:11px;font-weight:600;color:{d_color};margin-top:2px;'>ATH: {ath:,.0f}</div>"
                     
                     # RSI
                     if len(close) >= 14:
@@ -923,11 +960,12 @@ def get_us_market_levels():
                 if len(close) >= 2:
                     curr = float(close.iloc[-1])
                     prev = float(close.iloc[-2])
-                    diff = curr - prev
-                    pct = (diff / prev) * 100.0
-                    sign = "+" if diff >= 0 else ""
-                    color = "#00e676" if diff >= 0 else "#ff5252"
-                    res["NASDAQ"] = f"{curr:,.2f}<div style='font-size:12px;font-weight:600;color:{color};margin-top:2px;'>{sign}{diff:,.2f} ({sign}{pct:.2f}%)</div>"
+                    if prev > 0:
+                        diff = curr - prev
+                        pct = (diff / prev) * 100.0
+                        sign = "+" if diff >= 0 else ""
+                        color = "#00e676" if diff >= 0 else "#ff5252"
+                        res["NASDAQ"] = f"{curr:,.2f}<div style='font-size:12px;font-weight:600;color:{color};margin-top:2px;'>{sign}{diff:,.2f} ({sign}{pct:.2f}%)</div>"
 
             # 3. DOW JONES
             if '^DJI' in df['Close']:
@@ -935,11 +973,12 @@ def get_us_market_levels():
                 if len(close) >= 2:
                     curr = float(close.iloc[-1])
                     prev = float(close.iloc[-2])
-                    diff = curr - prev
-                    pct = (diff / prev) * 100.0
-                    sign = "+" if diff >= 0 else ""
-                    color = "#00e676" if diff >= 0 else "#ff5252"
-                    res["DOW JONES"] = f"{curr:,.2f}<div style='font-size:12px;font-weight:600;color:{color};margin-top:2px;'>{sign}{diff:,.2f} ({sign}{pct:.2f}%)</div>"
+                    if prev > 0:
+                        diff = curr - prev
+                        pct = (diff / prev) * 100.0
+                        sign = "+" if diff >= 0 else ""
+                        color = "#00e676" if diff >= 0 else "#ff5252"
+                        res["DOW JONES"] = f"{curr:,.2f}<div style='font-size:12px;font-weight:600;color:{color};margin-top:2px;'>{sign}{diff:,.2f} ({sign}{pct:.2f}%)</div>"
 
             # 4. US VIX
             if '^VIX' in df['Close']:
@@ -947,11 +986,12 @@ def get_us_market_levels():
                 if len(close) >= 2:
                     curr = float(close.iloc[-1])
                     prev = float(close.iloc[-2])
-                    diff = curr - prev
-                    pct = (diff / prev) * 100.0
-                    sign = "+" if diff >= 0 else ""
-                    color = "#00e676" if diff <= 0 else "#ff5252"
-                    res["US VIX"] = f"{curr:,.2f}<div style='font-size:12px;font-weight:600;color:{color};margin-top:2px;'>{sign}{diff:,.2f} ({sign}{pct:.2f}%)</div>"
+                    if prev > 0:
+                        diff = curr - prev
+                        pct = (diff / prev) * 100.0
+                        sign = "+" if diff >= 0 else ""
+                        color = "#00e676" if diff <= 0 else "#ff5252"
+                        res["US VIX"] = f"{curr:,.2f}<div style='font-size:12px;font-weight:600;color:{color};margin-top:2px;'>{sign}{diff:,.2f} ({sign}{pct:.2f}%)</div>"
 
             # 5. 10Y YIELD
             if '^TNX' in df['Close']:
@@ -960,9 +1000,8 @@ def get_us_market_levels():
                     curr = float(close.iloc[-1])
                     prev = float(close.iloc[-2])
                     diff = curr - prev
-                    sign = "+" if diff >= 0 else ""
                     color = "#fbbf24" if diff >= 0 else "#38bdf8"
-                    res["10Y YIELD"] = f"{curr:.3f}%<div style='font-size:11px;font-weight:600;color:{color};margin-top:2px;'>{sign}{diff*100:+.1f} bps</div>"
+                    res["10Y YIELD"] = f"{curr:.3f}%<div style='font-size:11px;font-weight:600;color:{color};margin-top:2px;'>{diff*100:+.1f} bps</div>"
     except Exception:
         pass
     return res
@@ -1003,17 +1042,26 @@ def get_cme_fedwatch_data():
     target_low = 3.75
     target_high = 4.00
     try:
-        dff_df = pd.read_csv('https://fred.stlouisfed.org/graph/fredgraph.csv?id=DFF', timeout=4)
-        if not dff_df.empty:
-            v = float(dff_df.iloc[-1]['DFF'])
-            if 0.5 < v < 20.0:
-                effr = v
-        u_df = pd.read_csv('https://fred.stlouisfed.org/graph/fredgraph.csv?id=DFEDTARU', timeout=4)
-        if not u_df.empty:
-            target_high = float(u_df.iloc[-1]['DFEDTARU'])
-        l_df = pd.read_csv('https://fred.stlouisfed.org/graph/fredgraph.csv?id=DFEDTARL', timeout=4)
-        if not l_df.empty:
-            target_low = float(l_df.iloc[-1]['DFEDTARL'])
+        import requests
+        def _fetch_fred_latest(series_id):
+            r = requests.get(f'https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}', timeout=4)
+            if r.status_code == 200:
+                df_fred = pd.read_csv(io.StringIO(r.text))
+                if not df_fred.empty and series_id in df_fred.columns:
+                    s_vals = pd.to_numeric(df_fred[series_id], errors='coerce').dropna()
+                    if not s_vals.empty:
+                        return float(s_vals.iloc[-1])
+            return None
+
+        v_effr = _fetch_fred_latest('DFF')
+        if v_effr is not None and 0.5 < v_effr < 20.0:
+            effr = v_effr
+        v_high = _fetch_fred_latest('DFEDTARU')
+        if v_high is not None and 0.0 <= v_high < 20.0:
+            target_high = v_high
+        v_low = _fetch_fred_latest('DFEDTARL')
+        if v_low is not None and 0.0 <= v_low < 20.0:
+            target_low = v_low
     except Exception:
         pass
 
@@ -1074,83 +1122,6 @@ def get_cme_fedwatch_data():
     }
 
 
-def render_us_futures_fedwatch_blocks():
-    """Render top metric blocks for Dow Future, Nasdaq Future, and CME FedWatch Tool."""
-    us_fut = get_us_futures_data()
-    fedwatch = get_cme_fedwatch_data()
-
-    dow_f = us_fut.get("DOW")
-    if dow_f:
-        d_sign = "+" if dow_f["change"] >= 0 else ""
-        d_col = "#00e676" if dow_f["change"] >= 0 else "#ff5252"
-        dow_val_html = f"{dow_f['price']:,.2f}<div style='font-size:12px;font-weight:600;color:{d_col};margin-top:2px;'>{d_sign}{dow_f['change']:,.2f} ({d_sign}{dow_f['pct']:.2f}%)</div>"
-    else:
-        dow_val_html = "N/A"
-
-    nq_f = us_fut.get("NASDAQ")
-    if nq_f:
-        n_sign = "+" if nq_f["change"] >= 0 else ""
-        n_col = "#00e676" if nq_f["change"] >= 0 else "#ff5252"
-        nq_val_html = f"{nq_f['price']:,.2f}<div style='font-size:12px;font-weight:600;color:{n_col};margin-top:2px;'>{n_sign}{nq_f['change']:,.2f} ({n_sign}{nq_f['pct']:.2f}%)</div>"
-    else:
-        nq_val_html = "N/A"
-
-    ease_val = fedwatch.get("ease_pct", 0.0)
-    no_chg_val = fedwatch.get("no_change_pct", 0.0)
-    hike_val = fedwatch.get("hike_pct", 0.0)
-    biggest = fedwatch.get("biggest", "No Change")
-    target_range = fedwatch.get("target_range", "3.75% - 4.00%")
-    effr = fedwatch.get("effr", "3.88%")
-    meeting = fedwatch.get("meeting", "Dec 9, 2026")
-
-    # Biggest highlight badge & glowing border for the dominant CME FedWatch outcome
-    is_ease_big = (biggest == "Ease")
-    ease_border = "2px solid #10b981;box-shadow:0 0 16px rgba(16,185,129,0.4);" if is_ease_big else "1px solid rgba(16,185,129,0.25);"
-    ease_badge = '<div style="display:inline-block;background:#10b981;color:#000;font-size:9px;font-weight:800;padding:2px 7px;border-radius:10px;margin-bottom:3px;letter-spacing:0.5px;">👑 BIGGEST VALUE</div>' if is_ease_big else ''
-
-    is_nc_big = (biggest == "No Change")
-    nc_border = "2px solid #f59e0b;box-shadow:0 0 16px rgba(245,158,11,0.4);" if is_nc_big else "1px solid rgba(245,158,11,0.25);"
-    nc_badge = '<div style="display:inline-block;background:#f59e0b;color:#000;font-size:9px;font-weight:800;padding:2px 7px;border-radius:10px;margin-bottom:3px;letter-spacing:0.5px;">👑 BIGGEST VALUE</div>' if is_nc_big else ''
-
-    is_hike_big = (biggest == "Hike")
-    hike_border = "2px solid #ef4444;box-shadow:0 0 16px rgba(239,68,68,0.4);" if is_hike_big else "1px solid rgba(239,68,68,0.25);"
-    hike_badge = '<div style="display:inline-block;background:#ef4444;color:#fff;font-size:9px;font-weight:800;padding:2px 7px;border-radius:10px;margin-bottom:3px;letter-spacing:0.5px;">👑 BIGGEST VALUE</div>' if is_hike_big else ''
-
-    st.html(f"""
-    <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:12px;">
-        <div style="background:rgba(30,58,138,0.18);border:1px solid rgba(59,130,246,0.35);border-radius:14px;padding:16px 12px;text-align:center;">
-            <div style="font-size:11px;color:#60a5fa;font-weight:700;letter-spacing:1px;margin-bottom:5px;">🇺🇸 DOW FUTURE</div>
-            <div style="font-size:22px;font-weight:800;color:#fff;">{dow_val_html}</div>
-        </div>
-        <div style="background:rgba(88,28,135,0.18);border:1px solid rgba(168,85,247,0.35);border-radius:14px;padding:16px 12px;text-align:center;">
-            <div style="font-size:11px;color:#c084fc;font-weight:700;letter-spacing:1px;margin-bottom:5px;">🌐 NASDAQ FUTURE</div>
-            <div style="font-size:22px;font-weight:800;color:#fff;">{nq_val_html}</div>
-        </div>
-        <div style="background:rgba(16,185,129,0.12);border:{ease_border};border-radius:14px;padding:16px 12px;text-align:center;position:relative;">
-            {ease_badge}
-            <div style="font-size:11px;color:#34d399;font-weight:700;letter-spacing:1px;margin-bottom:5px;">FEDWATCH: EASE %</div>
-            <div style="font-size:22px;font-weight:800;color:#fff;">{ease_val:.1f}%</div>
-            <div style="font-size:11px;font-weight:600;color:#34d399;margin-top:2px;">Rate Cut (-25 bps)</div>
-        </div>
-        <div style="background:rgba(245,158,11,0.12);border:{nc_border};border-radius:14px;padding:16px 12px;text-align:center;position:relative;">
-            {nc_badge}
-            <div style="font-size:11px;color:#fbbf24;font-weight:700;letter-spacing:1px;margin-bottom:5px;">FEDWATCH: NO CHANGE %</div>
-            <div style="font-size:22px;font-weight:800;color:#fff;">{no_chg_val:.1f}%</div>
-            <div style="font-size:11px;font-weight:600;color:#fbbf24;margin-top:2px;">Hold ({target_range})</div>
-        </div>
-        <div style="background:rgba(239,68,68,0.12);border:{hike_border};border-radius:14px;padding:16px 12px;text-align:center;position:relative;">
-            {hike_badge}
-            <div style="font-size:11px;color:#f87171;font-weight:700;letter-spacing:1px;margin-bottom:5px;">FEDWATCH: HIKE %</div>
-            <div style="font-size:22px;font-weight:800;color:#fff;">{hike_val:.1f}%</div>
-            <div style="font-size:11px;font-weight:600;color:#f87171;margin-top:2px;">Rate Hike (+25 bps)</div>
-        </div>
-    </div>
-    <div style="font-size:11px;color:#94a3b8;margin-top:-4px;margin-bottom:16px;text-align:right;">
-        🏛️ <b>CME FedWatch Tool</b> &nbsp;|&nbsp; Target Range: <b>{target_range}</b> &nbsp;|&nbsp; Current EFFR: <b>{effr}</b> &nbsp;|&nbsp; Next FOMC Decision: <b>{meeting}</b>
-    </div>
-    """)
-
-
 @st.cache_data(ttl=1790, show_spinner=False)
 def get_usa_dhamala_stocks(tickers, index_map=None):
     """Screen Russell 1000 & Nasdaq 100 stocks up 3%+ today with RSI, DMA & TradingView news."""
@@ -1182,6 +1153,8 @@ def get_usa_dhamala_stocks(tickers, index_map=None):
             if len(col_data) >= 2:
                 curr_close = float(col_data.iloc[-1])
                 prev_close = float(col_data.iloc[-2])
+                if prev_close <= 0:
+                    continue
                 pct_change = (curr_close / prev_close) - 1
                 if pct_change >= 0.03:
                     candidates.append({
@@ -1241,10 +1214,11 @@ def get_usa_dhamala_stocks(tickers, index_map=None):
         
         # Technicals: RSI & DMA
         try:
-            hist = yf.download(ticker, period="1y", progress=False)
+            hist = yf.Ticker(ticker).history(period="1y")
             if not hist.empty and len(hist) >= 14:
                 import ta
                 close_series = hist['Close'].iloc[:, 0] if isinstance(hist['Close'], pd.DataFrame) else hist['Close']
+                close_series = close_series.dropna()
                 rsi_d = ta.momentum.RSIIndicator(close_series, window=14).rsi().iloc[-1]
                 curr_price = close_series.iloc[-1]
                 
@@ -1737,6 +1711,8 @@ def get_global_markets_data():
                 current = float(df_t['Close'].iloc[-1])
                 prev = float(df_t['Close'].iloc[-2])
                 ath = float(df_t['High'].max())
+                if prev <= 0 or ath <= 0:
+                    continue
                 
                 pct_day = ((current / prev) - 1) * 100
                 pct_month = ((current / float(df_t['Close'].iloc[-22])) - 1) * 100 if len(df_t) >= 22 else 0
@@ -2357,8 +2333,8 @@ def get_fiidii():
     try:
         from nsepython import nse_fiidii
         df = nse_fiidii()
-        dii_net = float(df[df["category"] == "DII"]["netValue"].iloc[0])
-        fii_net = float(df[df["category"] == "FII/FPI"]["netValue"].iloc[0])
+        dii_net = float(str(df[df["category"] == "DII"]["netValue"].iloc[0]).replace(",", ""))
+        fii_net = float(str(df[df["category"] == "FII/FPI"]["netValue"].iloc[0]).replace(",", ""))
         return {"FII": fii_net, "DII": dii_net}
     except Exception:
         pass
@@ -2385,9 +2361,9 @@ def get_fiidii():
         for item in data:
             cat = item.get("category", "")
             if "FII" in cat or "FPI" in cat:
-                fii_net = float(item.get("netValue", 0))
+                fii_net = float(str(item.get("netValue", 0)).replace(",", ""))
             elif cat == "DII":
-                dii_net = float(item.get("netValue", 0))
+                dii_net = float(str(item.get("netValue", 0)).replace(",", ""))
         if fii_net is not None and dii_net is not None:
             return {"FII": fii_net, "DII": dii_net}
     except Exception:
@@ -2418,7 +2394,7 @@ def get_fii_stake_increases(_mtime=None):
     json_path = _fii_json_path()
     if os.path.exists(json_path):
         try:
-            with open(json_path) as f:
+            with open(json_path, encoding="utf-8") as f:
                 stored = json.load(f)
             data = stored.get("data", [])
             if data:
@@ -2599,10 +2575,10 @@ def get_top_mutual_funds():
                 return float(data[i]["nav"])
 
             current = nav(0)
-            daily   = round((current / nav(1)   - 1) * 100, 2) if len(data) > 1   else None
-            weekly  = round((current / nav(5)   - 1) * 100, 2) if len(data) > 5   else None
-            monthly = round((current / nav(21)  - 1) * 100, 2) if len(data) > 21  else None
-            yearly  = round((current / nav(252) - 1) * 100, 2) if len(data) > 252 else None
+            daily   = round((current / nav(1)   - 1) * 100, 2) if len(data) > 1   and nav(1) > 0   else None
+            weekly  = round((current / nav(5)   - 1) * 100, 2) if len(data) > 5   and nav(5) > 0   else None
+            monthly = round((current / nav(21)  - 1) * 100, 2) if len(data) > 21  and nav(21) > 0  else None
+            yearly  = round((current / nav(252) - 1) * 100, 2) if len(data) > 252 and nav(252) > 0 else None
 
             return {
                 "fund name":    name,
@@ -2879,7 +2855,7 @@ def get_corporate_announcements():
     import yfinance as yf
     from concurrent.futures import ThreadPoolExecutor
 
-    ssl._create_default_https_context = ssl._create_unverified_context
+    ssl_ctx = ssl._create_unverified_context()
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
@@ -2895,7 +2871,7 @@ def get_corporate_announcements():
     try:
         url = "https://www.nseindia.com/api/corporate-announcements?index=equities"
         req_main = urllib.request.Request("https://www.nseindia.com", headers=headers)
-        with urllib.request.urlopen(req_main, timeout=10) as response:
+        with urllib.request.urlopen(req_main, timeout=10, context=ssl_ctx) as response:
             cookie = response.headers.get('Set-Cookie')
             
         nse_headers = headers.copy()
@@ -2903,7 +2879,7 @@ def get_corporate_announcements():
             nse_headers['Cookie'] = cookie
             
         req = urllib.request.Request(url, headers=nse_headers)
-        with urllib.request.urlopen(req, timeout=10) as response:
+        with urllib.request.urlopen(req, timeout=10, context=ssl_ctx) as response:
             data = json.loads(response.read().decode('utf-8'))
             
         announcements = data.get("data", data) if isinstance(data, dict) else data
@@ -2935,7 +2911,7 @@ def get_corporate_announcements():
                 "company": item.get("sm_name", "N/A"),
                 "text": clean_text,
                 "date": item.get("an_dt", "").split(" ")[0] if item.get("an_dt") else "",
-                "link": item.get("attchmntFile", "#"),
+                "link": item.get("attchmntFile") or "#",
                 "sentiment": sentiment,
                 "deal_value": deal_value,
                 "market_cap": "N/A",
@@ -2956,7 +2932,7 @@ def get_corporate_announcements():
             'Referer': 'https://www.bseindia.com/',
         }
         req_bse = urllib.request.Request(bse_url, headers=bse_headers)
-        with urllib.request.urlopen(req_bse, timeout=10) as response:
+        with urllib.request.urlopen(req_bse, timeout=10, context=ssl_ctx) as response:
             bse_data = json.loads(response.read().decode('utf-8'))
             if "Table" in bse_data:
                 for item in bse_data["Table"]:
@@ -2989,12 +2965,13 @@ def get_corporate_announcements():
                         if len(parts) > 0:
                             company_name = parts[0].strip()
                             
+                    att_name = (item.get("ATTACHMENTNAME") or "").strip()
                     obj = {
                         "symbol": f"{scrip}.BO" if scrip != "N/A" else "N/A",
                         "company": company_name,
                         "text": clean_text,
                         "date": item.get("NEWS_DT", "").split("T")[0] if item.get("NEWS_DT") else "",
-                        "link": f"https://www.bseindia.com/xml-data/corpfiling/AttachLive/{item.get('ATTACHMENTNAME', '')}",
+                        "link": f"https://www.bseindia.com/xml-data/corpfiling/AttachLive/{att_name}" if att_name else "#",
                         "sentiment": sentiment,
                         "deal_value": deal_value,
                         "market_cap": "N/A",
@@ -3139,7 +3116,7 @@ def get_earnings_calendar():
                             })
                     except Exception:
                         pass
-            results.sort(key=lambda x: x["date"])
+            results.sort(key=lambda x: datetime.strptime(x["date"], "%d-%b-%Y"))
             if results:
                 return {"data": results[:60], "source": "NSE Event Calendar", "error": None}
     except Exception:
@@ -3817,8 +3794,8 @@ def run_dashboard():
                             if search_txt:
                                 s_q = search_txt.strip().upper()
                                 mask = (
-                                    filtered_df["company"].astype(str).str.upper().str.contains(s_q, na=False) |
-                                    filtered_df.get("name", pd.Series("", index=filtered_df.index)).astype(str).str.upper().str.contains(s_q, na=False)
+                                    filtered_df["company"].astype(str).str.upper().str.contains(s_q, regex=False, na=False) |
+                                    filtered_df.get("name", pd.Series("", index=filtered_df.index)).astype(str).str.upper().str.contains(s_q, regex=False, na=False)
                                 )
                                 filtered_df = filtered_df[mask]
 
@@ -4078,7 +4055,7 @@ def run_dashboard():
                 c1.metric("Stocks Scanned",    total)
                 c2.metric("Advances",          adv,  f"{adv/total*100:.1f}%")
                 c3.metric("Declines",          dec,  f"-{dec/total*100:.1f}%")
-                c4.metric("A/D Ratio",         str(ad_ratio) if ad_ratio else "N/A")
+                c4.metric("A/D Ratio",         str(ad_ratio) if ad_ratio is not None else "N/A")
                 c5.metric("% Above 200-DMA",   f"{breadth['above_200dma']/total*100:.1f}%")
                 c6.metric("% Above 50-DMA",    f"{breadth['above_50dma']/total*100:.1f}%")
 
@@ -4220,6 +4197,7 @@ def run_dashboard():
             if not deals_data["deals"]:
                 st.info("No significant wins or penalties found.")
             else:
+                import html as _html
                 html_cards = '<div class="deals-grid">'
                 for deal in deals_data["deals"]:
                     if deal["sentiment"] == "pos":
@@ -4231,10 +4209,17 @@ def run_dashboard():
                     else:
                         sent_class = "pill-reg30"
                         sent_icon = "📜 Regulation 30"
-                    val_badge = f'<span class="pill-badge pill-val">💰 Deal Value: {deal["deal_value"]}</span>' if deal["deal_value"] != "N/A" else ""
-                    mcap_badge = f'<span class="pill-badge" style="background: rgba(255,255,255,0.1); border: 1px solid #aaa;">🏢 MCap: {deal["market_cap"]}</span>' if deal["market_cap"] != "N/A" else ""
+                    esc_val = _html.escape(str(deal.get("deal_value", "")))
+                    esc_mcap = _html.escape(str(deal.get("market_cap", "")))
+                    esc_company = _html.escape(str(deal.get("company", "")))
+                    esc_symbol = _html.escape(str(deal.get("symbol", "")))
+                    esc_date = _html.escape(str(deal.get("date", "")))
+                    esc_text = _html.escape(str(deal.get("text", "")))
+                    esc_link = _html.escape(str(deal.get("link") or "#"), quote=True)
+                    val_badge = f'<span class="pill-badge pill-val">💰 Deal Value: {esc_val}</span>' if deal["deal_value"] != "N/A" else ""
+                    mcap_badge = f'<span class="pill-badge" style="background: rgba(255,255,255,0.1); border: 1px solid #aaa;">🏢 MCap: {esc_mcap}</span>' if deal["market_cap"] != "N/A" else ""
                     
-                    html_cards += f'<div class="glass-card"><div class="top-right-badges"><span class="pill-badge {sent_class}">{sent_icon}</span>{val_badge}</div><div class="deal-title">{deal["company"]} ({deal["symbol"]})</div><div class="deal-date">{deal["date"]}</div><div class="deal-text">{deal["text"]}</div><div>{mcap_badge}<span class="pill-badge pill-val" style="opacity: 0.6;">Total Order Book: N/A</span></div><a class="deal-link" href="{deal["link"]}" target="_blank">📄 View Official Filing (PDF)</a></div>'
+                    html_cards += f'<div class="glass-card"><div class="top-right-badges"><span class="pill-badge {sent_class}">{sent_icon}</span>{val_badge}</div><div class="deal-title">{esc_company} ({esc_symbol})</div><div class="deal-date">{esc_date}</div><div class="deal-text">{esc_text}</div><div>{mcap_badge}<span class="pill-badge pill-val" style="opacity: 0.6;">Total Order Book: N/A</span></div><a class="deal-link" href="{esc_link}" target="_blank">📄 View Official Filing (PDF)</a></div>'
                 
                 html_cards += '</div>'
                 st.markdown(html_cards, unsafe_allow_html=True)
@@ -4269,7 +4254,6 @@ def run_dashboard():
 
     # --- TAB 10: Dhamala ---
     with tab10:
-        render_us_futures_fedwatch_blocks()
         st.header("🚀 Dhamala: 3%+ Top 2000 Movers & Latest News")
         st.write("Fetching Top 2000 stocks up 3% or more today, grouped by market cap...")
         
