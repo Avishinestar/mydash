@@ -41,3 +41,7 @@ be5381e_dash.py
 remote_current.py
 uploaded_v1.py
 uploaded_v2.py
+
+# Runtime news cache (regenerated locally)
+bloomberg_cnbc_news_cache.json
+*.tmp

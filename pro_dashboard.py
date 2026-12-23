@@ -162,6 +162,48 @@ ET_RSS_FEEDS = {
     "Reuters India": "https://news.google.com/rss/search?q=site:reuters.com+India&hl=en-IN&gl=IN&ceid=IN:en"
 }
 
+BLOOMBERG_RSS_FEEDS = {
+    "Markets": "https://feeds.bloomberg.com/markets/news.rss",
+    "Politics": "https://feeds.bloomberg.com/politics/news.rss",
+    "Technology": "https://feeds.bloomberg.com/technology/news.rss",
+    "Economics": "https://feeds.bloomberg.com/economics/news.rss",
+    "Industries": "https://feeds.bloomberg.com/industries/news.rss",
+    "Businessweek": "https://feeds.bloomberg.com/businessweek/news.rss",
+    "Opinion": "https://feeds.bloomberg.com/bview/news.rss",
+    "Crypto": "https://feeds.bloomberg.com/crypto/news.rss",
+    "India (Bing)": "https://www.bing.com/news/search?q=site%3Abloomberg.com+India&format=rss",
+    "India Markets (Bing)": "https://www.bing.com/news/search?q=site%3Abloomberg.com+India+markets&format=rss",
+    "India Economy (Bing)": "https://www.bing.com/news/search?q=site%3Abloomberg.com+India+economy&format=rss",
+    "India Stocks (Bing)": "https://www.bing.com/news/search?q=site%3Abloomberg.com+India+stocks&format=rss",
+    "India RBI/Rupee (Bing)": "https://www.bing.com/news/search?q=site%3Abloomberg.com+RBI+rupee&format=rss",
+    "US (Bing)": "https://www.bing.com/news/search?q=site%3Abloomberg.com+US&format=rss",
+    "US Fed (Bing)": "https://www.bing.com/news/search?q=site%3Abloomberg.com+US+Fed&format=rss",
+    "US Wall Street (Bing)": "https://www.bing.com/news/search?q=site%3Abloomberg.com+Wall+Street&format=rss",
+    "US Stocks (Bing)": "https://www.bing.com/news/search?q=site%3Abloomberg.com+US+stocks&format=rss",
+}
+
+CNBC_RSS_FEEDS = {
+    "top": [
+        "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
+    ],
+    "trending": [
+        "https://news.google.com/rss/search?q=site:cnbc.com+(markets+OR+stocks+OR+trending+OR+breaking)+when:1d&hl=en-US&gl=US&ceid=US:en",
+        "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=15839069",
+        "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100727362",
+    ],
+    "latest": [
+        "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
+        "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10001147",
+        "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=15837362",
+        "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=15839069",
+        "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100727362",
+        "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=19854910",
+    ],
+    "technology": [
+        "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=19854910",
+    ],
+}
+
 GLOBAL_MARKETS = {
     "^GSPC": {"Country": "USA", "Name": "S&P 500", "MarketCap": 45.0},
     "^DJI": {"Country": "USA", "Name": "Dow Jones", "MarketCap": 11.0},
@@ -730,6 +772,432 @@ def fetch_rss_news(feed_url):
             "Published": entry.published if hasattr(entry, 'published') else "Recent"
         })
     return entries
+
+_BB_CNBC_RETENTION_SECONDS = 24 * 3600
+_BB_CNBC_MAX_INGEST_AGE_SECONDS = 30 * 3600
+_BB_CNBC_MAX_ITEMS_PER_BUCKET = 1000
+
+def _bb_cnbc_cache_mtime():
+    import os
+    p = _bb_cnbc_cache_path()
+    return os.path.getmtime(p) if os.path.exists(p) else 0
+
+def _canonical_article_url(link):
+    from urllib.parse import urlparse
+    url = _extract_direct_article_url(link)
+    if not url or "news.google.com" in url or "bing.com" in url:
+        return ""
+    try:
+        parsed = urlparse(url)
+        host = (parsed.netloc or "").lower()
+        if host.startswith("www."):
+            host = host[4:]
+        path = (parsed.path or "").rstrip("/")
+        if not host or not path:
+            return ""
+        return f"{host}{path}".lower()
+    except Exception:
+        return ""
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_et_rss_feeds_parallel():
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    results = {k: [] for k in ET_RSS_FEEDS}
+    with ThreadPoolExecutor(max_workers=len(ET_RSS_FEEDS)) as ex:
+        fut_map = {ex.submit(fetch_rss_news, url): name for name, url in ET_RSS_FEEDS.items()}
+        for fut in as_completed(fut_map):
+            name = fut_map[fut]
+            try:
+                results[name] = fut.result() or []
+            except Exception:
+                results[name] = []
+    return results
+
+def _bb_cnbc_cache_path():
+    import os
+    here = os.path.dirname(os.path.abspath(__file__)) if '__file__' in dir() else os.getcwd()
+    return os.path.join(here, "bloomberg_cnbc_news_cache.json")
+
+def _is_bloomberg_news_article(title):
+    import re
+    t = (title or "").strip()
+    if not t:
+        return False
+    if re.search(
+        r"(profile and biography|stock price quote|company profile|executive profile)",
+        t,
+        flags=re.IGNORECASE,
+    ):
+        return False
+    if re.search(r"\b(ltd|inc|corp|plc|llc)\.?$", t, flags=re.IGNORECASE) and len(t.split()) <= 5:
+        return False
+    return True
+
+def _escape_md_link_text(title):
+    return (title or "").replace("[", "\\[").replace("]", "\\]")
+
+def _extract_direct_article_url(link):
+    from urllib.parse import urlparse, parse_qs
+    url = (link or "").strip()
+    if "bing.com/news/apiclick" in url:
+        try:
+            qs = parse_qs(urlparse(url).query)
+            if qs.get("url"):
+                return qs["url"][0].strip()
+        except Exception:
+            pass
+    return url
+
+def _clean_bloomberg_summary(raw_summary, title=""):
+    import html, re
+    if not raw_summary:
+        return ""
+    s = html.unescape(re.sub(r"<[^>]+>", " ", str(raw_summary)))
+    s = re.sub(r"\s+", " ", s).strip()
+    # Reject known non-article boilerplate
+    if re.search(
+        r"(market data as of|data is subject to provider delays|cookie policy|subscribe to bloomberg|sign up for .* newsletter)",
+        s,
+        flags=re.IGNORECASE,
+    ):
+        return ""
+    # Reject summaries that just repeat the headline
+    norm_s = re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+    norm_t = re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
+    if not norm_s or len(s) < 80:
+        return ""
+    if norm_t and norm_s.startswith(norm_t) and (len(norm_s) - len(norm_t)) < 40:
+        return ""
+    return s
+
+def _clean_news_title(title):
+    import re
+    t = (title or "").strip()
+    t = re.sub(r"\s*[-|–]\s*(Bloomberg(?:\.com)?|CNBC(?:\.com)?)\s*$", "", t, flags=re.IGNORECASE)
+    return t.strip()
+
+def _news_dedupe_key(title, link):
+    import re
+    canon_url = _canonical_article_url(link)
+    if canon_url:
+        return f"url:{canon_url}"
+    cleaned = _clean_news_title(title).lower()
+    norm = re.sub(r"[^a-z0-9]+", " ", cleaned).strip()
+    return f"title:{norm}" if norm else (link or "").strip().lower()
+
+def _merge_news_entries(existing, incoming):
+    merged = dict(existing)
+    if incoming.get("regions") or existing.get("regions"):
+        merged["regions"] = sorted(set(existing.get("regions", [])) | set(incoming.get("regions", [])))
+    # Keep longest, richest summary
+    inc_sum = incoming.get("summary", "") or ""
+    ex_sum = existing.get("summary", "") or ""
+    if len(inc_sum) > len(ex_sum):
+        merged["summary"] = inc_sum
+    # Prefer direct publisher link over redirect links
+    ex_link = existing.get("link", "") or ""
+    inc_link = incoming.get("link", "") or ""
+    if ("news.google.com" in ex_link or "bing.com" in ex_link) and inc_link and "news.google.com" not in inc_link and "bing.com" not in inc_link:
+        merged["link"] = inc_link
+    elif not ex_link and inc_link:
+        merged["link"] = inc_link
+    # Track earliest first_seen_ts so 24h retention stays anchored to first display
+    ex_seen = float(existing.get("first_seen_ts", existing.get("published_ts", 0)) or 0)
+    inc_seen = float(incoming.get("first_seen_ts", incoming.get("published_ts", 0)) or 0)
+    if ex_seen and inc_seen:
+        merged["first_seen_ts"] = min(ex_seen, inc_seen)
+    else:
+        merged["first_seen_ts"] = ex_seen or inc_seen
+    # Prefer newer published_ts and updated headline when the same article URL is revised
+    ex_pub = float(existing.get("published_ts", 0) or 0)
+    inc_pub = float(incoming.get("published_ts", 0) or 0)
+    if inc_pub > ex_pub:
+        merged["published_ts"] = inc_pub
+        if incoming.get("title"):
+            merged["title"] = incoming["title"]
+    return merged
+
+def _parse_rss_timestamp(entry, fallback_ts):
+    import calendar
+    from datetime import timezone
+    from email.utils import parsedate_to_datetime
+    for field in ("published", "updated"):
+        raw = getattr(entry, field, None)
+        if raw:
+            try:
+                dt = parsedate_to_datetime(raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc).timestamp()
+            except Exception:
+                pass
+    for field in ("published_parsed", "updated_parsed"):
+        parsed = getattr(entry, field, None)
+        if parsed:
+            try:
+                return float(calendar.timegm(parsed))
+            except Exception:
+                pass
+    return float(fallback_ts)
+
+def _format_ist_datetime(ts):
+    from datetime import datetime, timezone, timedelta
+    ist_tz = timezone(timedelta(hours=5, minutes=30))
+    return datetime.fromtimestamp(float(ts), tz=ist_tz).strftime("%d %b %Y, %I:%M %p IST")
+
+def _classify_bloomberg_regions(title, summary="", source_name=""):
+    import re
+    text = f"{title or ''} {summary or ''}"
+    india_pattern = (
+        r"\b(india|indian|indians|rbi|reserve bank of india|nifty|sensex|nse|bse|sebi|"
+        r"rupee|inr|modi|narendra modi|mumbai|new delhi|delhi|bengaluru|bangalore|"
+        r"chennai|hyderabad|kolkata|tata|reliance|ambani|adani|infosys|tcs|wipro|"
+        r"hdfc|icici|sbi|kotak|bharti|airtel|bajaj|mahindra|larsen|itc|zomato|"
+        r"swiggy|flipkart|paytm|jio|hindustan|bharat)\b"
+    )
+    us_ci_pattern = (
+        r"\b(united states|america|american|americans|federal reserve|powell|fomc|"
+        r"wall street|treasury|treasuries|s&p\s*500|s&p|nasdaq|dow jones|dow|"
+        r"white house|trump|donald trump|biden|congress|senate|house of representatives|"
+        r"capitol hill|pentagon|nyse|dollar|usd|california|new york|washington|texas|"
+        r"tariff|tariffs|silicon valley|jd vance|vance|rubio|bessent|lutnick)\b"
+    )
+    us_cs_pattern = r"\b(?:US|U\.S\.|USA|U\.S\.A\.|Fed|SEC)\b(?!\$)"
+
+    regions = []
+    if re.search(india_pattern, text, flags=re.IGNORECASE):
+        regions.append("India")
+    if re.search(us_ci_pattern, text, flags=re.IGNORECASE) or re.search(us_cs_pattern, text):
+        regions.append("US")
+    return regions
+
+def _fetch_raw_rss_entries(url, timeout=10):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    return feedparser.parse(raw).entries or []
+
+def _load_bb_cnbc_store():
+    import json, os
+    empty = {
+        "bloomberg": {},
+        "cnbc": {"top": {}, "trending": {}, "latest": {}, "technology": {}},
+    }
+    path = _bb_cnbc_cache_path()
+    if not os.path.exists(path):
+        return empty
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return empty
+        data.setdefault("bloomberg", {})
+        cnbc = data.setdefault("cnbc", {})
+        for k in ("top", "trending", "latest", "technology"):
+            cnbc.setdefault(k, {})
+        return data
+    except Exception:
+        return empty
+
+def _save_bb_cnbc_store(store):
+    import json, os
+    path = _bb_cnbc_cache_path()
+    tmp_path = path + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(store, f, ensure_ascii=False)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+
+def _prune_and_sort_bucket(bucket, now_ts):
+    kept = {}
+    for item in bucket.values():
+        if not isinstance(item, dict):
+            continue
+        pub_ts = float(item.get("published_ts", 0) or 0)
+        seen_ts = float(item.get("first_seen_ts", pub_ts) or pub_ts)
+        # Retain if published within last 24h OR displayed on the tab for less than 24h
+        if (now_ts - pub_ts) >= _BB_CNBC_RETENTION_SECONDS and (now_ts - seen_ts) >= _BB_CNBC_RETENTION_SECONDS:
+            continue
+        canon_key = _news_dedupe_key(item.get("title", ""), item.get("link", ""))
+        if canon_key in kept:
+            kept[canon_key] = _merge_news_entries(kept[canon_key], item)
+        else:
+            kept[canon_key] = dict(item)
+    sorted_items = sorted(kept.items(), key=lambda kv: float(kv[1].get("published_ts", 0) or 0), reverse=True)
+    # Only apply safety cap if bucket exceeds ceiling; never drop items unnecessarily
+    if len(sorted_items) > _BB_CNBC_MAX_ITEMS_PER_BUCKET:
+        sorted_items = sorted_items[:_BB_CNBC_MAX_ITEMS_PER_BUCKET]
+    return dict(sorted_items)
+
+def _format_bucket_list(bucket):
+    items = []
+    for item in bucket.values():
+        pub_ts = float(item.get("published_ts", 0))
+        items.append({
+            "Title": item.get("title", ""),
+            "Link": item.get("link", ""),
+            "Summary": item.get("summary", ""),
+            "PublishedTS": pub_ts,
+            "PublishedIST": _format_ist_datetime(pub_ts) if pub_ts else "Time unavailable",
+            "Regions": item.get("regions", []),
+            "Source": item.get("source", ""),
+        })
+    items.sort(key=lambda x: x["PublishedTS"], reverse=True)
+    return items
+
+@st.cache_data(show_spinner=False)
+def load_cached_bloomberg_cnbc_news(_cache_mtime):
+    """Instant disk-cache loader (no network requests) so initial browser render stays fast."""
+    import time
+    now_ts = time.time()
+    store = _load_bb_cnbc_store()
+    bb_pruned = {
+        k: v for k, v in _prune_and_sort_bucket(store["bloomberg"], now_ts).items()
+        if _is_bloomberg_news_article(v.get("title", "")) and _clean_bloomberg_summary(v.get("summary", ""), v.get("title", ""))
+    }
+    cnbc_pruned = {
+        b: _prune_and_sort_bucket(store["cnbc"][b], now_ts)
+        for b in ("top", "trending", "latest", "technology")
+    }
+    meta = store.get("meta", {}) if isinstance(store.get("meta"), dict) else {}
+    updated_ts = float(meta.get("updated_ts", 0) or _cache_mtime or 0)
+    return {
+        "bloomberg": _format_bucket_list(bb_pruned),
+        "cnbc": {b: _format_bucket_list(cnbc_pruned[b]) for b in ("top", "trending", "latest", "technology")},
+        "updated_ist": _format_ist_datetime(updated_ts) if updated_ts else "Not fetched yet",
+        "failed_feeds": meta.get("failed_feeds", []),
+        "has_cache": bool(bb_pruned or any(cnbc_pruned.values())),
+    }
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_bloomberg_cnbc_news():
+    import time
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    now_ts = time.time()
+    store = _load_bb_cnbc_store()
+
+    # Build fetch jobs: (kind, bucket_name, label, url)
+    jobs = []
+    for label, url in BLOOMBERG_RSS_FEEDS.items():
+        jobs.append(("bloomberg", "bloomberg", label, url))
+
+    # Deduplicate CNBC URL fetches across buckets
+    cnbc_url_to_buckets = {}
+    for bucket_name, urls in CNBC_RSS_FEEDS.items():
+        for url in urls:
+            cnbc_url_to_buckets.setdefault(url, []).append(bucket_name)
+    for url, buckets in cnbc_url_to_buckets.items():
+        jobs.append(("cnbc", tuple(buckets), url, url))
+
+    fetched = []
+    failed_feeds = []
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        future_map = {ex.submit(_fetch_raw_rss_entries, url, 6): job for job in jobs for url in (job[3],)}
+        for fut in as_completed(future_map):
+            job = future_map[fut]
+            try:
+                entries = fut.result()
+            except Exception:
+                entries = []
+                failed_feeds.append(job[2] if job[0] == "bloomberg" else f"CNBC ({','.join(job[1])})")
+            fetched.append((job, entries))
+
+    # Ingest Bloomberg items (US, India, and related to India) — require substantive summary
+    bb_bucket = store["bloomberg"]
+    for job, entries in fetched:
+        if job[0] != "bloomberg":
+            continue
+        source_label = job[2]
+        for entry in entries:
+            raw_title = getattr(entry, "title", "") or ""
+            title = _clean_news_title(raw_title)
+            link = _extract_direct_article_url(getattr(entry, "link", "") or "")
+            raw_summary = getattr(entry, "summary", "") or getattr(entry, "description", "") or ""
+            summary = _clean_bloomberg_summary(raw_summary, title)
+            if not title or not link or not _is_bloomberg_news_article(title) or not summary:
+                continue
+            regions = _classify_bloomberg_regions(title, summary, source_label)
+            if not regions:
+                continue
+            pub_ts = _parse_rss_timestamp(entry, now_ts)
+            key = _news_dedupe_key(title, link)
+            if key not in bb_bucket and (now_ts - pub_ts) > _BB_CNBC_MAX_INGEST_AGE_SECONDS:
+                continue
+            incoming = {
+                "title": title,
+                "link": link,
+                "summary": summary,
+                "published_ts": pub_ts,
+                "first_seen_ts": now_ts,
+                "regions": sorted(regions),
+                "source": source_label,
+            }
+            bb_bucket[key] = _merge_news_entries(bb_bucket[key], incoming) if key in bb_bucket else incoming
+
+    # Ingest CNBC items into top, trending, latest, technology
+    cnbc_results_by_url = {job[3]: entries for job, entries in fetched if job[0] == "cnbc"}
+    for bucket_name, urls in CNBC_RSS_FEEDS.items():
+        bucket = store["cnbc"][bucket_name]
+        # For trending, use Google News trending feed if available; otherwise fallback feeds
+        effective_urls = urls
+        if bucket_name == "trending":
+            primary_entries = cnbc_results_by_url.get(urls[0], [])
+            effective_urls = [urls[0]] if primary_entries else urls[1:]
+        for url in effective_urls:
+            entries = cnbc_results_by_url.get(url, [])
+            for entry in entries:
+                raw_title = getattr(entry, "title", "") or ""
+                title = _clean_news_title(raw_title)
+                link = (getattr(entry, "link", "") or "").strip()
+                if not title or not link:
+                    continue
+                pub_ts = _parse_rss_timestamp(entry, now_ts)
+                key = _news_dedupe_key(title, link)
+                if key not in bucket and (now_ts - pub_ts) > _BB_CNBC_MAX_INGEST_AGE_SECONDS:
+                    continue
+                incoming = {
+                    "title": title,
+                    "link": link,
+                    "published_ts": pub_ts,
+                    "first_seen_ts": now_ts,
+                    "regions": [],
+                    "source": "CNBC",
+                }
+                bucket[key] = _merge_news_entries(bucket[key], incoming) if key in bucket else incoming
+
+    # Enforce >= 24h retention, canonical URL dedupe, and persist
+    store["bloomberg"] = {
+        k: v for k, v in _prune_and_sort_bucket(store["bloomberg"], now_ts).items()
+        if _is_bloomberg_news_article(v.get("title", "")) and _clean_bloomberg_summary(v.get("summary", ""), v.get("title", ""))
+    }
+    for bucket_name in ("top", "trending", "latest", "technology"):
+        store["cnbc"][bucket_name] = _prune_and_sort_bucket(store["cnbc"][bucket_name], now_ts)
+    store["meta"] = {
+        "updated_ts": now_ts,
+        "failed_feeds": sorted(set(failed_feeds)),
+    }
+    _save_bb_cnbc_store(store)
+
+    return {
+        "bloomberg": _format_bucket_list(store["bloomberg"]),
+        "cnbc": {
+            "top": _format_bucket_list(store["cnbc"]["top"]),
+            "trending": _format_bucket_list(store["cnbc"]["trending"]),
+            "latest": _format_bucket_list(store["cnbc"]["latest"]),
+            "technology": _format_bucket_list(store["cnbc"]["technology"]),
+        },
+        "updated_ist": _format_ist_datetime(now_ts),
+        "failed_feeds": store["meta"]["failed_feeds"],
+        "has_cache": True,
+    }
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_stock_data_daily():
@@ -3374,18 +3842,19 @@ def run_dashboard():
             st.cache_data.clear()
             st.rerun()
 
-    tab1, tab10, tab_usa, tab2, tab4, tab5, tab6, tab3, tab7, tab8, tab9 = st.tabs([
+    tab1, tab10, tab_usa, tab4, tab5, tab6, tab3, tab7, tab8, tab9, tab2, tab_bb_cnbc = st.tabs([
         "🏭  Sectors",
         "🚀 Dhamala",
         "🇺🇸 USA",
-        "📊  Scanners",
         "📰  News & Macro",
         "🌐  Global Markets",
         "📡  Market Breadth",
         "💎  Fundamentals",
         "🛢  Commodities",
         "🤝 Bids and Deals",
-        "📅  Earnings"
+        "📅  Earnings",
+        "📊  Scanners",
+        "📺  Bloomberg & CNBC"
     ])
 
     # --- TAB 1: Sector Performance ---
@@ -3642,16 +4111,16 @@ def run_dashboard():
                         df_top5 = df_sectors.sort_values("weekly", ascending=False).head(5).copy()
                         df_top5.insert(0, "Sr.No.", range(1, len(df_top5) + 1))
                         st.dataframe(_color_pct(df_top5[cols_sector]),
-                                     use_container_width=True, hide_index=True)
+                                     width="stretch", hide_index=True)
                     else:
-                        st.dataframe(_color_pct(out_week[cols_sector]), use_container_width=True, hide_index=True)
+                        st.dataframe(_color_pct(out_week[cols_sector]), width="stretch", hide_index=True)
 
                 with col2:
                     _section("Sector Underperformance", "🔴", f"Weekly Alpha <= 0 vs Nifty 50{nse_as_of}")
                     if under_week.empty:
                         st.info("All sectors outperforming Nifty 50 this week — broad-based rally.")
                     else:
-                        st.dataframe(_color_pct(under_week[cols_sector]), use_container_width=True, hide_index=True)
+                        st.dataframe(_color_pct(under_week[cols_sector]), width="stretch", hide_index=True)
                     
                 if not out_week.empty or not under_week.empty:
                     st.divider()
@@ -3671,7 +4140,7 @@ def run_dashboard():
                                     df_best["Sr.No."] = df_best["sr. no."]
                                 elif "Sr.No." not in df_best.columns:
                                     df_best.insert(0, "Sr.No.", range(1, len(df_best) + 1))
-                                st.dataframe(_color_pct(df_best[cols]), use_container_width=True, hide_index=True)
+                                st.dataframe(_color_pct(df_best[cols]), width="stretch", hide_index=True)
                             else:
                                 st.info(f"Data unavailable for {best_sector}.")
                         else:
@@ -3690,7 +4159,7 @@ def run_dashboard():
                                     df_worst["Sr.No."] = df_worst["sr. no."]
                                 elif "Sr.No." not in df_worst.columns:
                                     df_worst.insert(0, "Sr.No.", range(1, len(df_worst) + 1))
-                                st.dataframe(_color_pct(df_worst[cols]), use_container_width=True, hide_index=True)
+                                st.dataframe(_color_pct(df_worst[cols]), width="stretch", hide_index=True)
                             else:
                                 st.info(f"Data unavailable for {worst_sector}.")
                         else:
@@ -3725,7 +4194,7 @@ def run_dashboard():
                         df_all_indices = pd.DataFrame(all_indices_list)
                         cols_all = ["sr. no.", "index name", "daily returns %", "weekly returns %",
                                     "monthly returns %", "quarterly returns %", "yearly returns %", "remark for insights"]
-                        st.dataframe(_color_pct(df_all_indices[cols_all]), use_container_width=True, hide_index=True)
+                        st.dataframe(_color_pct(df_all_indices[cols_all]), width="stretch", hide_index=True)
 
                     with col_fii_stake:
                         _section("FII / FPI Stake Changes", "🏦", "Top 2000 Market Cap Universe")
@@ -3816,7 +4285,7 @@ def run_dashboard():
 
                             st.dataframe(
                                 _color_pct(filtered_df[cols_fii]),
-                                use_container_width=True,
+                                width="stretch",
                                 hide_index=True,
                                 height=480
                             )
@@ -3835,7 +4304,7 @@ def run_dashboard():
                         elif "Sr.No." not in df_overall.columns:
                             df_overall.insert(0, "Sr.No.", range(1, len(df_overall) + 1))
                         cols_overall = ["Sr.No.", "stock", "daily", "weekly", "monthly", "quarterly", "yearly", "EPS QoQ %", "EPS YoY %", "insight"]
-                        st.dataframe(_color_pct(df_overall[cols_overall]), use_container_width=True, hide_index=True)
+                        st.dataframe(_color_pct(df_overall[cols_overall]), width="stretch", hide_index=True)
                     else:
                         st.info("Overall constituent tracking unavailable.")
 
@@ -3847,7 +4316,7 @@ def run_dashboard():
                         df_mf = pd.DataFrame(mf_data)
                         st.dataframe(
                             _color_pct(df_mf[["sr. no.", "fund name", "category", "NAV (₹)", "daily %", "weekly %", "monthly %", "yearly %"]]),
-                            use_container_width=True, hide_index=True
+                            width="stretch", hide_index=True
                         )
                     else:
                         st.info("Mutual fund data unavailable. Check internet connectivity to api.mfapi.in.")
@@ -3860,7 +4329,7 @@ def run_dashboard():
                         df_comm = pd.DataFrame(commodity_data)
                         st.dataframe(
                             df_comm[["commodity", "unit", "current price", "INR price (Latur)", "day change %", "% from 5Y high"]],
-                            use_container_width=True, hide_index=True
+                            width="stretch", hide_index=True
                         )
                     else:
                         st.info("Commodity data unavailable.")
@@ -3884,7 +4353,7 @@ def run_dashboard():
                 df_breakout = pd.DataFrame(breakout_data)
                 cols_b = ["sr. no.", "stock", "sector", "current price", "% to 52W high",
                           "volume (vs 20D avg)", "MACD", "MA alignment", "RSI (14)", "overall confirmation"]
-                st.dataframe(_color_pct(df_breakout[cols_b]), use_container_width=True, hide_index=True)
+                st.dataframe(_color_pct(df_breakout[cols_b]), width="stretch", hide_index=True)
             else:
                 st.info("No breakout candidates found right now.")
 
@@ -3892,7 +4361,7 @@ def run_dashboard():
             _section("Weekly RSI Oversold — Nifty 500", "📉", "Weekly RSI < 40 while price is below 200-DMA · Top 20 sorted by lowest RSI")
             rsi_candidates = get_nifty500_weekly_rsi_scan()
             if rsi_candidates:
-                st.dataframe(_color_pct(pd.DataFrame(rsi_candidates)), use_container_width=True, hide_index=True)
+                st.dataframe(_color_pct(pd.DataFrame(rsi_candidates)), width="stretch", hide_index=True)
             else:
                 st.info("No RSI < 40 candidates found below 200-DMA in Nifty 500 universe.")
 
@@ -3907,7 +4376,7 @@ def run_dashboard():
                     cols_buy = ["sr. no.", "stock", "prev day close (NSE)", "day change %", "candle",
                                 "daily buying vol", "daily buying %",
                                 "weekly buying vol", "weekly buying %"]
-                    st.dataframe(_color_pct(df_buy[cols_buy]), use_container_width=True, hide_index=True)
+                    st.dataframe(_color_pct(df_buy[cols_buy]), width="stretch", hide_index=True)
                 else:
                     st.info("No data available.")
             with col_sell:
@@ -3917,7 +4386,7 @@ def run_dashboard():
                     cols_sell = ["sr. no.", "stock", "prev day close (NSE)", "day change %", "candle",
                                  "daily selling vol", "daily selling %",
                                  "weekly selling vol", "weekly selling %"]
-                    st.dataframe(_color_pct(df_sell[cols_sell]), use_container_width=True, hide_index=True)
+                    st.dataframe(_color_pct(df_sell[cols_sell]), width="stretch", hide_index=True)
                 else:
                     st.info("No data available.")
 
@@ -3974,7 +4443,7 @@ def run_dashboard():
                 st.success(f"Found **{len(df_dcf)}** stocks near DCF intrinsic value ({selected_univ}).")
                 st.dataframe(
                     _color_pct(df_dcf[cols_order]),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
             else:
@@ -3983,50 +4452,61 @@ def run_dashboard():
     # --- TAB 4: News & Macro ---
     with tab4:
         st.header("Live News Aggregator")
-        
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            st.subheader("4. Stocks in News (Upside Potential)")
-            markets_news = fetch_rss_news(ET_RSS_FEEDS["Markets"])
-            for n in markets_news:
-                st.markdown(f"- **[{n['Title']}]({n['Link']})** ({n['Published']})")
-                
-            st.subheader("9. Recent Contracts / Bid Winners")
-            comp_news = fetch_rss_news(ET_RSS_FEEDS["Companies"])
-            for n in comp_news:
-                st.markdown(f"- **[{n['Title']}]({n['Link']})** ({n['Published']})")
-                
-        with col2:
-            st.subheader("5. Macroeconomic News")
-            macro_news = fetch_rss_news(ET_RSS_FEEDS["Macro Economy"])
-            for n in macro_news:
-                st.markdown(f"- **[{n['Title']}]({n['Link']})** ({n['Published']})")
-                
-            st.subheader("8. Best & Worst Q2 Results (Earnings News)")
-            earn_news = fetch_rss_news(ET_RSS_FEEDS["Earnings"])
-            for n in earn_news:
-                st.markdown(f"- **[{n['Title']}]({n['Link']})** ({n['Published']})")
+        col_nm_btn, _ = st.columns([2, 8])
+        with col_nm_btn:
+            if st.button("▶ Load News & Macro", key="run_news_macro", type="primary"):
+                st.session_state['news_macro_loaded'] = True
 
-            st.subheader("Reuters India News")
-            reuters_news = fetch_rss_news(ET_RSS_FEEDS["Reuters India"])
-            for n in reuters_news:
-                st.markdown(f"- **[{n['Title']}]({n['Link']})** ({n['Published']})")
+        if not st.session_state.get('news_macro_loaded'):
+            st.info("Click **▶ Load News & Macro** above to fetch live Economic Times and Reuters India headlines.")
+        else:
+            with _spinner("Fetching live news feeds in parallel..."):
+                et_feeds = fetch_et_rss_feeds_parallel()
+            col1, col2 = st.columns(2)
+            with col1:
+                st.subheader("4. Stocks in News (Upside Potential)")
+                for n in et_feeds.get("Markets", []):
+                    st.markdown(f"- **[{_escape_md_link_text(n['Title'])}]({n['Link']})** ({n['Published']})")
+
+                st.subheader("9. Recent Contracts / Bid Winners")
+                for n in et_feeds.get("Companies", []):
+                    st.markdown(f"- **[{_escape_md_link_text(n['Title'])}]({n['Link']})** ({n['Published']})")
+
+            with col2:
+                st.subheader("5. Macroeconomic News")
+                for n in et_feeds.get("Macro Economy", []):
+                    st.markdown(f"- **[{_escape_md_link_text(n['Title'])}]({n['Link']})** ({n['Published']})")
+
+                st.subheader("8. Best & Worst Q2 Results (Earnings News)")
+                for n in et_feeds.get("Earnings", []):
+                    st.markdown(f"- **[{_escape_md_link_text(n['Title'])}]({n['Link']})** ({n['Published']})")
+
+                st.subheader("Reuters India News")
+                for n in et_feeds.get("Reuters India", []):
+                    st.markdown(f"- **[{_escape_md_link_text(n['Title'])}]({n['Link']})** ({n['Published']})")
 
     # --- TAB 5: Global Markets ---
     with tab5:
         st.header("Top 20 Global Markets Performance")
-        with _spinner("Fetching maximum history for global indices to determine ATH..."):
-            global_data = get_global_markets_data()
-            if global_data:
-                df_global = pd.DataFrame(global_data)
-                cols = ["sr no", "name of country", "name of index", "indices current value", 
-                        "% of current value from preceding day", "monthly %", "quarterly %", 
-                        "yearly %", "3-year %", "its ATH", "% from ATH", 
-                        "remarks for insights from investor"]
-                st.dataframe(_color_pct(df_global[cols]), use_container_width=True, hide_index=True)
-            else:
-                st.error("Could not fetch global markets data.")
+        col_gm_btn, _ = st.columns([2, 8])
+        with col_gm_btn:
+            if st.button("▶ Load Global Markets", key="run_global_markets", type="primary"):
+                st.session_state['global_markets_loaded'] = True
+
+        if not st.session_state.get('global_markets_loaded'):
+            st.info("Click **▶ Load Global Markets** above to fetch history and ATH levels for 20 major world indices.")
+        else:
+            with _spinner("Fetching maximum history for global indices to determine ATH..."):
+                global_data = get_global_markets_data()
+                if global_data:
+                    df_global = pd.DataFrame(global_data)
+                    cols = ["sr no", "name of country", "name of index", "indices current value",
+                            "% of current value from preceding day", "monthly %", "quarterly %",
+                            "yearly %", "3-year %", "its ATH", "% from ATH",
+                            "remarks for insights from investor"]
+                    st.dataframe(_color_pct(df_global[cols]), width="stretch", hide_index=True)
+                else:
+                    st.error("Could not fetch global markets data.")
 
     # --- TAB 6: Market Breadth ---
     with tab6:
@@ -4065,14 +4545,14 @@ def run_dashboard():
                     st.subheader(f"Near 52-Week Highs  ({breadth['new_52w_highs']} stocks)")
                     if breadth["high_stocks"]:
                         st.dataframe(pd.DataFrame({"stock": breadth["high_stocks"]}),
-                                     use_container_width=True, hide_index=True)
+                                     width="stretch", hide_index=True)
                     else:
                         st.info("No stocks within 1.5% of 52W high.")
                 with col_l:
                     st.subheader(f"Near 52-Week Lows  ({breadth['new_52w_lows']} stocks)")
                     if breadth["low_stocks"]:
                         st.dataframe(pd.DataFrame({"stock": breadth["low_stocks"]}),
-                                     use_container_width=True, hide_index=True)
+                                     width="stretch", hide_index=True)
                     else:
                         st.info("No stocks within 1.5% of 52W low.")
             else:
@@ -4081,39 +4561,46 @@ def run_dashboard():
     # --- TAB 7: Commodities & Currencies ---
     with tab7:
         st.header("Commodities & Currency Monitor")
+        col_cc_btn, _ = st.columns([3, 7])
+        with col_cc_btn:
+            if st.button("▶ Load Commodities & Currencies", key="run_comm_curr", type="primary"):
+                st.session_state['comm_curr_loaded'] = True
 
-        col_comm, col_curr = st.columns(2)
+        if not st.session_state.get('comm_curr_loaded'):
+            st.info("Click **▶ Load Commodities & Currencies** above to fetch live MCX/spot commodity prices and currency rates vs INR.")
+        else:
+            col_comm, col_curr = st.columns(2)
 
-        with col_comm:
-            st.subheader("Commodities")
-            with _spinner("Fetching commodity prices..."):
-                ext_comm = get_extended_commodity_data()
-            if ext_comm:
-                st.caption("Gold & Silver: INR price = MCX spot rate (Latur local market reference). "
-                           "1 troy oz = 31.1035g · USD/INR fetched live.")
-                st.dataframe(
-                    _color_pct(pd.DataFrame(ext_comm)[["commodity", "unit", "price",
-                                            "INR price (Latur)", "day %",
-                                            "week %", "month %", "quarter %", "yearly %",
-                                            "% from 5Y high", "insight"]]),
-                    use_container_width=True, hide_index=True,
-                )
-            else:
-                st.info("Commodity data unavailable.")
+            with col_comm:
+                st.subheader("Commodities")
+                with _spinner("Fetching commodity prices..."):
+                    ext_comm = get_extended_commodity_data()
+                if ext_comm:
+                    st.caption("Gold & Silver: INR price = MCX spot rate (Latur local market reference). "
+                               "1 troy oz = 31.1035g · USD/INR fetched live.")
+                    st.dataframe(
+                        _color_pct(pd.DataFrame(ext_comm)[["commodity", "unit", "price",
+                                                "INR price (Latur)", "day %",
+                                                "week %", "month %", "quarter %", "yearly %",
+                                                "% from 5Y high", "insight"]]),
+                        width="stretch", hide_index=True,
+                    )
+                else:
+                    st.info("Commodity data unavailable.")
 
-        with col_curr:
-            st.subheader("Currencies vs Indian Rupee")
-            with _spinner("Fetching currency rates..."):
-                curr_data = get_currency_data()
-            if curr_data:
-                st.dataframe(
-                    _color_pct(pd.DataFrame(curr_data)[["pair", "rate", "day %",
-                                             "week %", "month %", "yearly %",
-                                             "% from 5Y high", "insight"]]),
-                    use_container_width=True, hide_index=True,
-                )
-            else:
-                st.info("Currency data unavailable.")
+            with col_curr:
+                st.subheader("Currencies vs Indian Rupee")
+                with _spinner("Fetching currency rates..."):
+                    curr_data = get_currency_data()
+                if curr_data:
+                    st.dataframe(
+                        _color_pct(pd.DataFrame(curr_data)[["pair", "rate", "day %",
+                                                 "week %", "month %", "yearly %",
+                                                 "% from 5Y high", "insight"]]),
+                        width="stretch", hide_index=True,
+                    )
+                else:
+                    st.info("Currency data unavailable.")
 
     # --- TAB 8: Bids and Deals ---
     with tab8:
@@ -4189,40 +4676,48 @@ def run_dashboard():
         </style>
         """, unsafe_allow_html=True)
         
-        deals_data = get_corporate_announcements()
-        
-        if deals_data.get("error"):
-            st.warning(f"⚠️ Could not fetch deals data: {deals_data['error']}")
+        col_bd_btn, _ = st.columns([2, 8])
+        with col_bd_btn:
+            if st.button("▶ Load Bids & Deals", key="run_bids_deals", type="primary"):
+                st.session_state['bids_deals_loaded'] = True
+
+        if not st.session_state.get('bids_deals_loaded'):
+            st.info("Click **▶ Load Bids & Deals** above to fetch live corporate filings, order wins, and penalties.")
         else:
-            if not deals_data["deals"]:
-                st.info("No significant wins or penalties found.")
+            deals_data = get_corporate_announcements()
+
+            if deals_data.get("error"):
+                st.warning(f"⚠️ Could not fetch deals data: {deals_data['error']}")
             else:
-                import html as _html
-                html_cards = '<div class="deals-grid">'
-                for deal in deals_data["deals"]:
-                    if deal["sentiment"] == "pos":
-                        sent_class = "pill-pos"
-                        sent_icon = "👍 Win / Order"
-                    elif deal["sentiment"] == "neg":
-                        sent_class = "pill-neg"
-                        sent_icon = "👎 Penalty / Default"
-                    else:
-                        sent_class = "pill-reg30"
-                        sent_icon = "📜 Regulation 30"
-                    esc_val = _html.escape(str(deal.get("deal_value", "")))
-                    esc_mcap = _html.escape(str(deal.get("market_cap", "")))
-                    esc_company = _html.escape(str(deal.get("company", "")))
-                    esc_symbol = _html.escape(str(deal.get("symbol", "")))
-                    esc_date = _html.escape(str(deal.get("date", "")))
-                    esc_text = _html.escape(str(deal.get("text", "")))
-                    esc_link = _html.escape(str(deal.get("link") or "#"), quote=True)
-                    val_badge = f'<span class="pill-badge pill-val">💰 Deal Value: {esc_val}</span>' if deal["deal_value"] != "N/A" else ""
-                    mcap_badge = f'<span class="pill-badge" style="background: rgba(255,255,255,0.1); border: 1px solid #aaa;">🏢 MCap: {esc_mcap}</span>' if deal["market_cap"] != "N/A" else ""
-                    
-                    html_cards += f'<div class="glass-card"><div class="top-right-badges"><span class="pill-badge {sent_class}">{sent_icon}</span>{val_badge}</div><div class="deal-title">{esc_company} ({esc_symbol})</div><div class="deal-date">{esc_date}</div><div class="deal-text">{esc_text}</div><div>{mcap_badge}<span class="pill-badge pill-val" style="opacity: 0.6;">Total Order Book: N/A</span></div><a class="deal-link" href="{esc_link}" target="_blank">📄 View Official Filing (PDF)</a></div>'
-                
-                html_cards += '</div>'
-                st.markdown(html_cards, unsafe_allow_html=True)
+                if not deals_data["deals"]:
+                    st.info("No significant wins or penalties found.")
+                else:
+                    import html as _html
+                    html_cards = '<div class="deals-grid">'
+                    for deal in deals_data["deals"]:
+                        if deal["sentiment"] == "pos":
+                            sent_class = "pill-pos"
+                            sent_icon = "👍 Win / Order"
+                        elif deal["sentiment"] == "neg":
+                            sent_class = "pill-neg"
+                            sent_icon = "👎 Penalty / Default"
+                        else:
+                            sent_class = "pill-reg30"
+                            sent_icon = "📜 Regulation 30"
+                        esc_val = _html.escape(str(deal.get("deal_value", "")))
+                        esc_mcap = _html.escape(str(deal.get("market_cap", "")))
+                        esc_company = _html.escape(str(deal.get("company", "")))
+                        esc_symbol = _html.escape(str(deal.get("symbol", "")))
+                        esc_date = _html.escape(str(deal.get("date", "")))
+                        esc_text = _html.escape(str(deal.get("text", "")))
+                        esc_link = _html.escape(str(deal.get("link") or "#"), quote=True)
+                        val_badge = f'<span class="pill-badge pill-val">💰 Deal Value: {esc_val}</span>' if deal["deal_value"] != "N/A" else ""
+                        mcap_badge = f'<span class="pill-badge" style="background: rgba(255,255,255,0.1); border: 1px solid #aaa;">🏢 MCap: {esc_mcap}</span>' if deal["market_cap"] != "N/A" else ""
+
+                        html_cards += f'<div class="glass-card"><div class="top-right-badges"><span class="pill-badge {sent_class}">{sent_icon}</span>{val_badge}</div><div class="deal-title">{esc_company} ({esc_symbol})</div><div class="deal-date">{esc_date}</div><div class="deal-text">{esc_text}</div><div>{mcap_badge}<span class="pill-badge pill-val" style="opacity: 0.6;">Total Order Book: N/A</span></div><a class="deal-link" href="{esc_link}" target="_blank">📄 View Official Filing (PDF)</a></div>'
+
+                    html_cards += '</div>'
+                    st.markdown(html_cards, unsafe_allow_html=True)
 
     # --- TAB 9: Earnings Calendar ---
     with tab9:
@@ -4245,7 +4740,7 @@ def run_dashboard():
             if earnings.get("data"):
                 df_earn = pd.DataFrame(earnings["data"])
                 st.dataframe(df_earn[["company", "date", "event"]],
-                             use_container_width=True, hide_index=True)
+                             width="stretch", hide_index=True)
             else:
                 st.warning(f"⚠️  {earnings.get('error', 'No data available.')}")
                 st.info("NSE Event Calendar requires an Indian IP address. "
@@ -4488,6 +4983,90 @@ def run_dashboard():
                             render_usa_cards(usa_small, "Small Cap")
 
         render_usa_fragment()
+
+    # --- TAB: Bloomberg & CNBC ---
+    with tab_bb_cnbc:
+        st.header("Bloomberg & CNBC")
+
+        col_bb_btn, col_bb_info = st.columns([3, 7])
+        with col_bb_btn:
+            fetch_latest = st.button("🔄 Fetch Latest News", key="refresh_bb_cnbc", type="primary")
+
+        if fetch_latest:
+            get_bloomberg_cnbc_news.clear()
+            with _spinner("Fetching latest Bloomberg & CNBC news (retaining articles for at least 24 hours)..."):
+                news_data = get_bloomberg_cnbc_news()
+        else:
+            # Instant load from local 24h cache so browser startup stays fast
+            news_data = load_cached_bloomberg_cnbc_news(_bb_cnbc_cache_mtime())
+
+        with col_bb_info:
+            st.caption(
+                f"All news remains on this tab for at least 24 hours · "
+                f"Timestamps shown in IST · Last updated: **{news_data['updated_ist']}**"
+            )
+            if news_data.get("failed_feeds"):
+                st.caption(f"⚠️ {len(news_data['failed_feeds'])} feed(s) timed out on last refresh: {', '.join(news_data['failed_feeds'][:5])}")
+
+        if not news_data.get("has_cache"):
+            st.info("Click **🔄 Fetch Latest News** above to pull Bloomberg & CNBC updates.")
+
+        col_bb, col_cnbc = st.columns(2)
+
+        with col_bb:
+            st.subheader("Bloomberg — US & India")
+            region_filter = st.radio(
+                "Filter Bloomberg updates",
+                ["All", "US", "India"],
+                horizontal=True,
+                label_visibility="collapsed",
+                key="bb_region_filter",
+            )
+            bb_items = news_data["bloomberg"]
+            if region_filter == "US":
+                bb_items = [n for n in bb_items if "US" in n.get("Regions", [])]
+            elif region_filter == "India":
+                bb_items = [n for n in bb_items if "India" in n.get("Regions", [])]
+
+            st.caption(f"Showing **{len(bb_items)}** Bloomberg article(s) (US, India & India-related)")
+            if bb_items:
+                with st.container(height=760):
+                    lines = []
+                    for n in bb_items:
+                        tags = []
+                        if "US" in n.get("Regions", []):
+                            tags.append("`US`")
+                        if "India" in n.get("Regions", []):
+                            tags.append("`India`")
+                        tag_str = (" " + " ".join(tags)) if tags else ""
+                        lines.append(
+                            f"- **[{_escape_md_link_text(n['Title'])}]({n['Link']})**{tag_str} — *{n['PublishedIST']}*  \n"
+                            f"  {n['Summary']}"
+                        )
+                    st.markdown("\n\n".join(lines))
+            else:
+                st.info("No Bloomberg US / India articles found for this filter yet.")
+
+        with col_cnbc:
+            st.subheader("CNBC")
+            cnbc_sections = [
+                ("Top News", "top"),
+                ("Trending News", "trending"),
+                ("Latest News", "latest"),
+                ("Technology News", "technology"),
+            ]
+            for sec_title, sec_key in cnbc_sections:
+                sec_items = news_data["cnbc"].get(sec_key, [])
+                with st.expander(f"{sec_title} ({len(sec_items)})", expanded=True):
+                    if sec_items:
+                        with st.container(height=280):
+                            lines = [
+                                f"- **[{_escape_md_link_text(n['Title'])}]({n['Link']})** — *{n['PublishedIST']}*"
+                                for n in sec_items
+                            ]
+                            st.markdown("\n".join(lines))
+                    else:
+                        st.info(f"No CNBC {sec_title.lower()} items available right now.")
 
 if __name__ == "__main__":
     run_dashboard()
