@@ -143,7 +143,7 @@ SECTORS = {
     "PHARMA": "^CNXPHARMA",
     "METAL": "^CNXMETAL",
     "ENERGY": "^CNXENERGY",
-    "FINANCIAL SERVICES": "^CNXFIN",
+    "FINANCIAL SERVICES": "NIFTY_FIN_SERVICE.NS",
     "REALTY": "^CNXREALTY",
     "MEDIA": "^CNXMEDIA",
     "PSU BANK": "^CNXPSUBANK",
@@ -443,7 +443,7 @@ def get_volume_split_stocks():
 def _fetch_nse_all_indices_snapshot():
     """Fetch NSE allIndices payload once and parse its latest session date."""
     from datetime import datetime
-    snapshot = {"indices": {}, "session_date": None, "timestamp": ""}
+    snapshot = {"indices": {}, "session_date": None, "timestamp": "", "one_week_ago_date": None}
     try:
         import requests
         session = requests.Session()
@@ -460,15 +460,44 @@ def _fetch_nse_all_indices_snapshot():
             snapshot["indices"] = {d.get("index"): d for d in payload.get("data", []) if d.get("index")}
             ts_str = (payload.get("timestamp") or "").strip()
             snapshot["timestamp"] = ts_str
-            date_token = ts_str[:11] if len(ts_str) >= 11 else ((payload.get("dates") or {}).get("previousDay") or "").strip()
+            dates_obj = payload.get("dates") or {}
+            date_token = ts_str[:11] if len(ts_str) >= 11 else (dates_obj.get("previousDay") or "").strip()
             if date_token:
                 try:
                     snapshot["session_date"] = datetime.strptime(date_token, "%d-%b-%Y").date()
                 except Exception:
                     pass
+            wk_token = (dates_obj.get("oneWeekAgo") or "").strip()
+            if wk_token:
+                try:
+                    snapshot["one_week_ago_date"] = datetime.strptime(wk_token, "%d-%b-%Y").date()
+                except Exception:
+                    pass
     except Exception:
         pass
     return snapshot
+
+def _weekly_return_pct(close_s, one_week_ago_date=None):
+    """Compute weekly % return aligned to NSE's oneWeekAgo date when available, else 5 trading days."""
+    if close_s is None or close_s.empty or len(close_s) < 2:
+        return None
+    current = float(close_s.iloc[-1])
+    if one_week_ago_date is not None:
+        idx_dates = pd.Index([pd.Timestamp(d).date() for d in close_s.index])
+        eligible = [i for i, d in enumerate(idx_dates) if d <= one_week_ago_date]
+        if eligible:
+            base = float(close_s.iloc[eligible[-1]])
+            if base > 0:
+                return ((current / base) - 1) * 100
+    if len(close_s) >= 6:
+        base = float(close_s.iloc[-6])
+        if base > 0:
+            return ((current / base) - 1) * 100
+    if len(close_s) >= 5:
+        base = float(close_s.iloc[-5])
+        if base > 0:
+            return ((current / base) - 1) * 100
+    return None
 
 def _fetch_latest_yf_quotes(tickers, raw_info_out=None):
     """Fetch latest regularMarketPrice and IST trade date via yfinance Ticker.info in parallel."""
@@ -592,7 +621,7 @@ def get_sector_data():
     nse_snap = _fetch_nse_all_indices_snapshot()
     nse_indices = nse_snap.get("indices", {})
     nse_session_date = nse_snap.get("session_date")
-    def _safe_float(val, default=0.0):
+    def _safe_float(val, default=None):
         if val is None:
             return default
         s = str(val).replace(",", "").strip()
@@ -603,34 +632,40 @@ def get_sector_data():
         except ValueError:
             return default
 
+    def _round_or_none(val):
+        return round(val, 2) if val is not None else None
+
     try:
         for short_name, nse_name in sector_mapping.items():
             d = nse_indices.get(nse_name)
             if d:
                 last = _safe_float(d.get("last"), 0.0)
-                pct_d = _safe_float(d.get("percentChange"), 0.0)
+                pct_d = _safe_float(d.get("percentChange"), None)
                 w_val = _safe_float(d.get("oneWeekAgoVal"), 0.0)
-                pct_w = round(((last / w_val) - 1) * 100, 2) if w_val > 0 and last > 0 else pct_d
-                pct_m = _safe_float(d.get("perChange30d"), 0.0)
-                pct_y = _safe_float(d.get("perChange365d"), 0.0)
-                pct_q = round(pct_m * 0.75, 2)
+                pct_w = ((last / w_val) - 1) * 100 if w_val and w_val > 0 and last and last > 0 else None
+                pct_m = _safe_float(d.get("perChange30d"), None)
+                pct_y = _safe_float(d.get("perChange365d"), None)
 
                 data[short_name] = {
-                    "Daily": round(pct_d, 2),
-                    "Weekly": round(pct_w, 2),
-                    "Monthly": round(pct_m, 2),
-                    "Quarterly": pct_q,
-                    "Yearly": round(pct_y, 2)
+                    "Daily": _round_or_none(pct_d),
+                    "Weekly": _round_or_none(pct_w),
+                    "Monthly": _round_or_none(pct_m),
+                    "Quarterly": None,
+                    "Yearly": _round_or_none(pct_y)
                 }
     except Exception:
         pass
 
-    # If all sectors were fetched officially, refine quarterly and return
-    if len(data) >= 16 and "NIFTY 50" in data:
+    # Populate real 63-trading-day Quarterly returns from Yahoo Finance for all supported indices.
+    # (MEDIA and COMMODITIES lack historical series on Yahoo Finance and remain None rather than fabricated.)
+    if data and "NIFTY 50" in data:
         try:
-            yf_pairs = [("NIFTY 50", "^NSEI"), ("BANK", "^NSEBANK"), ("IT", "^CNXIT"), ("AUTO", "^CNXAUTO"), ("PHARMA", "^CNXPHARMA")]
+            yf_pairs = [
+                (s_name, yf_t) for s_name, yf_t in SECTORS.items()
+                if s_name in data and yf_t not in ("^CNXMEDIA", "^CNXCMDT")
+            ]
             yf_indices = [t for _, t in yf_pairs]
-            df_q = yf.download(yf_indices, period="6mo", interval="1d", progress=False, threads=2)
+            df_q = yf.download(yf_indices, period="6mo", interval="1d", progress=False, threads=4)
             if not df_q.empty:
                 c_df = df_q["Close"] if "Close" in df_q else df_q
                 if isinstance(c_df, pd.Series):
@@ -640,8 +675,9 @@ def get_sector_data():
                 if nse_session_date is not None:
                     for s_name, yf_t in yf_pairs:
                         d_nse = nse_indices.get(sector_mapping[s_name])
-                        if d_nse and d_nse.get("last"):
-                            idx_quotes[yf_t] = (nse_session_date, float(d_nse["last"]))
+                        last_nse = _safe_float(d_nse.get("last"), 0.0) if d_nse else 0.0
+                        if last_nse and last_nse > 0:
+                            idx_quotes[yf_t] = (nse_session_date, last_nse)
                 missing_idx = [
                     yf_t for _, yf_t in yf_pairs
                     if yf_t in c_df.columns and not c_df[yf_t].dropna().empty
@@ -657,11 +693,11 @@ def get_sector_data():
                         )
                         if len(s_series) >= 64:
                             q_ret = round(float((s_series.iloc[-1] / s_series.iloc[-64]) - 1) * 100, 2)
-                            if s_name in data:
-                                data[s_name]["Quarterly"] = q_ret
+                            data[s_name]["Quarterly"] = q_ret
         except Exception:
             pass
-        return data
+        if len(data) == len(sector_mapping):
+            return data
 
     # Method 2: Fallback to Yahoo Finance batch download
     tickers = list(SECTORS.values())
@@ -727,11 +763,11 @@ def get_sector_data():
             if s_series.index[-1] != valid_dates[-1]:
                 is_stale = True
         return {
-            "Daily":     float((s_series.iloc[-1] / s_series.iloc[-2])  - 1) * 100 if not is_stale and len(s_series) >= 2 else 0.0,
-            "Weekly":    float((s_series.iloc[-1] / s_series.iloc[-6])  - 1) * 100 if len(s_series) >= 6 else float((s_series.iloc[-1] / s_series.iloc[-5]) - 1) * 100 if len(s_series) >= 5 else 0.0,
-            "Monthly":   float((s_series.iloc[-1] / s_series.iloc[-22]) - 1) * 100 if len(s_series) >= 22 else 0.0,
-            "Quarterly": float((s_series.iloc[-1] / s_series.iloc[-64]) - 1) * 100 if len(s_series) >= 64 else 0.0,
-            "Yearly":    float((s_series.iloc[-1] / s_series.iloc[0])   - 1) * 100 if len(s_series) > 0 else 0.0,
+            "Daily":     float((s_series.iloc[-1] / s_series.iloc[-2])  - 1) * 100 if not is_stale and len(s_series) >= 2 else None,
+            "Weekly":    _weekly_return_pct(s_series, nse_snap.get("one_week_ago_date")) if not is_stale else None,
+            "Monthly":   float((s_series.iloc[-1] / s_series.iloc[-22]) - 1) * 100 if not is_stale and len(s_series) >= 22 else None,
+            "Quarterly": float((s_series.iloc[-1] / s_series.iloc[-64]) - 1) * 100 if not is_stale and len(s_series) >= 64 else None,
+            "Yearly":    float((s_series.iloc[-1] / s_series.iloc[0])   - 1) * 100 if not is_stale and len(s_series) >= 200 else None,
         }
 
     for name, ticker in SECTORS.items():
@@ -739,8 +775,8 @@ def get_sector_data():
             continue
         if ticker in close_df.columns:
             m = _calc_metrics(close_df[ticker])
-            if m is not None:
-                data[name] = {k: round(v, 2) for k, v in m.items()}
+            if m is not None and m["Weekly"] is not None:
+                data[name] = {k: (round(v, 2) if v is not None else None) for k, v in m.items()}
                 continue
 
         constituents = SECTOR_CONSTITUENTS.get(name, [])
@@ -752,12 +788,15 @@ def get_sector_data():
                     m_list.append(c_m)
 
         if m_list:
+            def _avg_key(key):
+                vals = [x[key] for x in m_list if x[key] is not None]
+                return round(sum(vals) / len(vals), 2) if vals else None
             data[name] = {
-                "Daily":     round(sum(x["Daily"] for x in m_list) / len(m_list), 2),
-                "Weekly":    round(sum(x["Weekly"] for x in m_list) / len(m_list), 2),
-                "Monthly":   round(sum(x["Monthly"] for x in m_list) / len(m_list), 2),
-                "Quarterly": round(sum(x["Quarterly"] for x in m_list) / len(m_list), 2),
-                "Yearly":    round(sum(x["Yearly"] for x in m_list) / len(m_list), 2),
+                "Daily":     _avg_key("Daily"),
+                "Weekly":    _avg_key("Weekly"),
+                "Monthly":   _avg_key("Monthly"),
+                "Quarterly": _avg_key("Quarterly"),
+                "Yearly":    _avg_key("Yearly"),
             }
 
     return data
@@ -1390,7 +1429,7 @@ def get_us_market_levels():
         "10Y YIELD": "N/A"
     }
     try:
-        tickers = ['^GSPC', '^IXIC', '^DJI', '^VIX', '^TNX']
+        tickers = ['^GSPC', '^IXIC', '^DJI', '^TNX']
         df = yf.download(tickers, period='1y', interval='1d', progress=False)
         if not df.empty and 'Close' in df:
             # 1. S&P 500
@@ -1406,8 +1445,16 @@ def get_us_market_levels():
                         color = "#00e676" if diff >= 0 else "#ff5252"
                         res["S&P 500"] = f"{curr:,.2f}<div style='font-size:12px;font-weight:600;color:{color};margin-top:2px;'>{sign}{diff:,.2f} ({sign}{pct:.2f}%)</div>"
                     
-                    # ATH
-                    ath = float(close.max())
+                    # True intraday ATH (fallback to 1Y High if max history unavailable)
+                    ath = None
+                    try:
+                        sp_max = yf.Ticker('^GSPC').history(period='max')
+                        if not sp_max.empty and 'High' in sp_max:
+                            ath = float(sp_max['High'].dropna().max())
+                    except Exception:
+                        pass
+                    if not ath or ath <= 0:
+                        ath = float(df['High']['^GSPC'].dropna().max()) if ('High' in df and '^GSPC' in df['High']) else float(close.max())
                     if ath > 0:
                         dist = ((curr - ath) / ath) * 100.0
                         d_color = "#00e676" if dist >= -2.0 else ("#fbbf24" if dist >= -6.0 else "#ff5252")
@@ -1505,58 +1552,97 @@ def get_us_futures_data():
 
 @st.cache_data(ttl=600, show_spinner=False)
 def get_cme_fedwatch_data():
-    """Calculate CME FedWatch probabilities (Ease %, No Change %, Hike %) using Fed Funds futures."""
-    effr = 3.88
-    target_low = 3.75
-    target_high = 4.00
+    """Calculate CME FedWatch probabilities for the next upcoming FOMC meeting using Fed Funds futures."""
+    import calendar
+    import math
+    from datetime import date, datetime, timezone
+    import requests
+
+    fomc_dates = [
+        date(2026, 12, 9),
+        date(2027, 1, 27),
+        date(2027, 3, 17),
+        date(2027, 4, 28),
+        date(2027, 6, 9),
+        date(2027, 7, 28),
+        date(2027, 9, 15),
+        date(2027, 10, 27),
+        date(2027, 12, 8),
+    ]
+    month_codes = {1: "F", 2: "G", 3: "H", 4: "J", 5: "K", 6: "M", 7: "N", 8: "Q", 9: "U", 10: "V", 11: "X", 12: "Z"}
+
+    today = datetime.now(timezone.utc).date()
+    next_meeting = next((d for d in fomc_dates if d >= today), None)
+    if next_meeting is None:
+        return None
+
+    effr = None
+    target_low = None
+    target_high = None
     try:
-        import requests
         def _fetch_fred_latest(series_id):
-            r = requests.get(f'https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}', timeout=4)
+            r = requests.get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}", timeout=6)
             if r.status_code == 200:
                 df_fred = pd.read_csv(io.StringIO(r.text))
                 if not df_fred.empty and series_id in df_fred.columns:
-                    s_vals = pd.to_numeric(df_fred[series_id], errors='coerce').dropna()
+                    s_vals = pd.to_numeric(df_fred[series_id], errors="coerce").dropna()
                     if not s_vals.empty:
                         return float(s_vals.iloc[-1])
             return None
 
-        v_effr = _fetch_fred_latest('DFF')
-        if v_effr is not None and 0.5 < v_effr < 20.0:
+        v_effr = _fetch_fred_latest("DFF")
+        if v_effr is not None and 0.0 < v_effr < 20.0:
             effr = v_effr
-        v_high = _fetch_fred_latest('DFEDTARU')
+        v_high = _fetch_fred_latest("DFEDTARU")
         if v_high is not None and 0.0 <= v_high < 20.0:
             target_high = v_high
-        v_low = _fetch_fred_latest('DFEDTARL')
+        v_low = _fetch_fred_latest("DFEDTARL")
         if v_low is not None and 0.0 <= v_low < 20.0:
             target_low = v_low
     except Exception:
         pass
 
-    fut_price = 95.940
-    try:
-        zqz = yf.Ticker('ZQZ26.CBT')
-        p = zqz.info.get('regularMarketPrice')
-        if not p or p < 80:
-            h = zqz.history(period='5d')
-            if not h.empty:
-                p = float(h['Close'].iloc[-1])
-        if p and p > 80:
-            fut_price = float(p)
-        else:
-            zq = yf.Ticker('ZQ=F')
-            p2 = zq.info.get('regularMarketPrice')
-            if p2 and p2 > 80:
-                fut_price = float(p2)
-    except Exception:
-        pass
+    if effr is None or target_low is None or target_high is None:
+        return None
+
+    days_in_month = calendar.monthrange(next_meeting.year, next_meeting.month)[1]
+    remaining_days = max(days_in_month - next_meeting.day, 1)
+
+    # For late-month meetings (<10 days remaining), use the full following month contract
+    # to avoid amplifying a few bps of futures noise by days_in_month / remaining_days.
+    use_next_month = remaining_days < 10
+    if use_next_month:
+        nm_month = 1 if next_meeting.month == 12 else next_meeting.month + 1
+        nm_year = next_meeting.year + 1 if next_meeting.month == 12 else next_meeting.year
+        fut_ticker = f"ZQ{month_codes[nm_month]}{str(nm_year)[-2:]}.CBT"
+    else:
+        fut_ticker = f"ZQ{month_codes[next_meeting.month]}{str(next_meeting.year)[-2:]}.CBT"
+
+    fut_price = None
+    for tk_sym in (fut_ticker, "ZQ=F"):
+        try:
+            tk = yf.Ticker(tk_sym)
+            p = tk.info.get("regularMarketPrice")
+            if not p or p < 80:
+                h = tk.history(period="5d")
+                if not h.empty:
+                    p = float(h["Close"].dropna().iloc[-1])
+            if p and p > 80:
+                fut_price = float(p)
+                break
+        except Exception:
+            pass
+
+    if fut_price is None:
+        return None
 
     r_implied = 100.0 - fut_price
-    # Day-weighted formula for FOMC December meeting (meeting on day 9 of 31 days)
-    r_end = (31.0 * r_implied - 9.0 * effr) / 22.0
+    if use_next_month:
+        r_end = r_implied
+    else:
+        r_end = (days_in_month * r_implied - next_meeting.day * effr) / remaining_days
     delta = r_end - effr
 
-    import math
     sigma = 0.11
     w_ease = math.exp(-0.5 * ((delta - (-0.25)) / sigma) ** 2)
     w_hold = math.exp(-0.5 * ((delta - 0.0) / sigma) ** 2)
@@ -1586,9 +1672,8 @@ def get_cme_fedwatch_data():
         "target_range": f"{target_low:.2f}% - {target_high:.2f}%",
         "effr": f"{effr:.2f}%",
         "implied_rate": f"{r_implied:.2f}%",
-        "meeting": "Dec 9, 2026"
+        "meeting": next_meeting.strftime("%b %d, %Y")
     }
-
 
 @st.cache_data(ttl=1790, show_spinner=False)
 def get_usa_dhamala_stocks(tickers, index_map=None):
@@ -2234,25 +2319,27 @@ def get_sector_performers(sector_name):
     try:
         df = yf.download(tickers, period="1y", interval="1d", progress=False, threads=2)
         synced_map, as_of_str = _extract_and_sync_close_map(df, tickers)
+        one_week_ago_date = _fetch_nse_all_indices_snapshot().get("one_week_ago_date")
 
         results = []
         for t, close_s in synced_map.items():
             try:
                 
                 current = float(close_s.iloc[-1])
-                daily = ((current / float(close_s.iloc[-2])) - 1) * 100 if len(close_s) >= 2 else 0.0
-                weekly = ((current / float(close_s.iloc[-6])) - 1) * 100 if len(close_s) >= 6 else ((current / float(close_s.iloc[-5])) - 1) * 100 if len(close_s) >= 5 else 0.0
-                monthly = ((current / float(close_s.iloc[-22])) - 1) * 100 if len(close_s) >= 22 else 0.0
-                quarterly = ((current / float(close_s.iloc[-64])) - 1) * 100 if len(close_s) >= 64 else 0.0
-                yearly = ((current / float(close_s.iloc[0])) - 1) * 100 if len(close_s) >= 1 else 0.0
+                daily = ((current / float(close_s.iloc[-2])) - 1) * 100 if len(close_s) >= 2 else None
+                weekly = _weekly_return_pct(close_s, one_week_ago_date)
+                monthly = ((current / float(close_s.iloc[-22])) - 1) * 100 if len(close_s) >= 22 else None
+                quarterly = ((current / float(close_s.iloc[-64])) - 1) * 100 if len(close_s) >= 64 else None
+                yearly = ((current / float(close_s.iloc[0])) - 1) * 100 if len(close_s) >= 200 else None
+                w_cmp = weekly if weekly is not None else 0.0
                 
-                if weekly >= 5:
+                if w_cmp >= 5:
                     remark = "Stellar breakout momentum driving the sector."
-                elif weekly >= 2:
+                elif w_cmp >= 2:
                     remark = "Solid outperformance."
-                elif weekly >= 0:
+                elif w_cmp >= 0:
                     remark = "Positive but soft momentum."
-                elif weekly >= -3:
+                elif w_cmp >= -3:
                     remark = "Lagging the sector's general rally."
                 else:
                     remark = "Heavy underperformance; structural weakness."
@@ -2277,26 +2364,27 @@ def get_sector_performers(sector_name):
                     
                 results.append({
                     "stock": t.replace(".NS", ""),
-                    "daily": round(daily, 2),
-                    "weekly": round(weekly, 2),
-                    "monthly": round(monthly, 2),
-                    "quarterly": round(quarterly, 2),
-                    "yearly": round(yearly, 2),
+                    "daily": round(daily, 2) if daily is not None else None,
+                    "weekly": round(weekly, 2) if weekly is not None else None,
+                    "monthly": round(monthly, 2) if monthly is not None else None,
+                    "quarterly": round(quarterly, 2) if quarterly is not None else None,
+                    "yearly": round(yearly, 2) if yearly is not None else None,
                     "insight": remark,
                     "stocks from sector": t.replace(".NS", ""),
-                    "daily %": round(daily, 2),
-                    "weekly %": round(weekly, 2),
-                    "monthly %": round(monthly, 2),
-                    "quarterly %": round(quarterly, 2),
-                    "yearly %": round(yearly, 2),
+                    "daily %": round(daily, 2) if daily is not None else None,
+                    "weekly %": round(weekly, 2) if weekly is not None else None,
+                    "monthly %": round(monthly, 2) if monthly is not None else None,
+                    "quarterly %": round(quarterly, 2) if quarterly is not None else None,
+                    "yearly %": round(yearly, 2) if yearly is not None else None,
                     "remark for insights": remark
                 })
             except Exception:
                 pass
         
         # Deep copy to ensure serial numbers don't cross-contaminate between best and worst
-        best = [r.copy() for r in sorted(results, key=lambda x: x["weekly %"], reverse=True)[:10]]
-        worst = [r.copy() for r in sorted(results, key=lambda x: x["weekly %"])[:10]]
+        valid_wk = [r for r in results if r["weekly %"] is not None]
+        best = [r.copy() for r in sorted(valid_wk, key=lambda x: x["weekly %"], reverse=True)[:10]]
+        worst = [r.copy() for r in sorted(valid_wk, key=lambda x: x["weekly %"])[:10]]
         
         for i, r in enumerate(best):
             r["Sr.No."] = i + 1
@@ -2470,22 +2558,24 @@ def get_top_10_overall_stocks():
         df = yf.download(all_tickers, period="1y", interval="1d", progress=False, threads=2)
         raw_info_cache = {}
         synced_map, as_of_str = _extract_and_sync_close_map(df, all_tickers, raw_info_out=raw_info_cache)
+        one_week_ago_date = _fetch_nse_all_indices_snapshot().get("one_week_ago_date")
 
         results = []
         for t, close_s in synced_map.items():
             try:
                 current = float(close_s.iloc[-1])
 
-                daily = ((current / float(close_s.iloc[-2])) - 1) * 100 if len(close_s) >= 2 else 0
-                weekly = ((current / float(close_s.iloc[-6])) - 1) * 100 if len(close_s) >= 6 else 0
-                monthly = ((current / float(close_s.iloc[-22])) - 1) * 100 if len(close_s) >= 22 else 0
-                quarterly = ((current / float(close_s.iloc[-64])) - 1) * 100 if len(close_s) >= 64 else 0
-                yearly = ((current / float(close_s.iloc[0])) - 1) * 100
+                daily = ((current / float(close_s.iloc[-2])) - 1) * 100 if len(close_s) >= 2 else None
+                weekly = _weekly_return_pct(close_s, one_week_ago_date)
+                monthly = ((current / float(close_s.iloc[-22])) - 1) * 100 if len(close_s) >= 22 else None
+                quarterly = ((current / float(close_s.iloc[-64])) - 1) * 100 if len(close_s) >= 64 else None
+                yearly = ((current / float(close_s.iloc[0])) - 1) * 100 if len(close_s) >= 200 else None
+                w_cmp = weekly if weekly is not None else 0.0
 
-                if weekly >= 5: remark = "Stellar breakout momentum driving entire market."
-                elif weekly >= 2: remark = "Solid macro outperformance."
-                elif weekly >= 0: remark = "Positive but soft momentum."
-                elif weekly >= -3: remark = "Lagging the general rally."
+                if w_cmp >= 5: remark = "Stellar breakout momentum driving entire market."
+                elif w_cmp >= 2: remark = "Solid macro outperformance."
+                elif w_cmp >= 0: remark = "Positive but soft momentum."
+                elif w_cmp >= -3: remark = "Lagging the general rally."
                 else: remark = "Heavy underperformance; structural weakness."
 
                 # Include recent FII/FPI stake change in insights
@@ -2509,25 +2599,25 @@ def get_top_10_overall_stocks():
                 results.append({
                     "ticker": t,
                     "stock": t.replace(".NS", ""),
-                    "daily": round(daily, 2),
-                    "weekly": round(weekly, 2),
-                    "monthly": round(monthly, 2),
-                    "quarterly": round(quarterly, 2),
-                    "yearly": round(yearly, 2),
+                    "daily": round(daily, 2) if daily is not None else None,
+                    "weekly": round(weekly, 2) if weekly is not None else None,
+                    "monthly": round(monthly, 2) if monthly is not None else None,
+                    "quarterly": round(quarterly, 2) if quarterly is not None else None,
+                    "yearly": round(yearly, 2) if yearly is not None else None,
                     "insight": remark,
                     "stock symbol": t.replace(".NS", ""),
-                    "daily %": round(daily, 2),
-                    "weekly %": round(weekly, 2),
-                    "monthly %": round(monthly, 2),
-                    "quarterly %": round(quarterly, 2),
-                    "yearly %": round(yearly, 2),
+                    "daily %": round(daily, 2) if daily is not None else None,
+                    "weekly %": round(weekly, 2) if weekly is not None else None,
+                    "monthly %": round(monthly, 2) if monthly is not None else None,
+                    "quarterly %": round(quarterly, 2) if quarterly is not None else None,
+                    "yearly %": round(yearly, 2) if yearly is not None else None,
                     "remark for insights": remark,
                     "as_of": as_of_str,
                 })
             except Exception:
                 pass
 
-        results = sorted(results, key=lambda x: x["weekly %"], reverse=True)[:10]
+        results = sorted([r for r in results if r["weekly %"] is not None], key=lambda x: x["weekly %"], reverse=True)[:10]
         from concurrent.futures import ThreadPoolExecutor
         missing_eps_tickers = [r["ticker"] for r in results if r["ticker"] not in raw_info_cache]
         if missing_eps_tickers:
@@ -2546,7 +2636,7 @@ def get_top_10_overall_stocks():
             info = raw_info_cache.get(r["ticker"], {})
             qoq = info.get("earningsQuarterlyGrowth")
             yoy = info.get("earningsGrowth")
-            r["EPS QoQ %"] = f"{round(qoq * 100, 1)}%" if qoq is not None else "N/A"
+            r["Qtr EPS YoY %"] = f"{round(qoq * 100, 1)}%" if qoq is not None else "N/A"
             r["EPS YoY %"] = f"{round(yoy * 100, 1)}%" if yoy is not None else "N/A"
         return results
     except Exception:
@@ -2793,7 +2883,7 @@ def get_nifty50_pe():
     except Exception:
         pass
 
-    return 20.62
+    return None
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_fiidii():
@@ -2983,7 +3073,7 @@ def get_commodity_data():
                 "commodity":     name,
                 "unit":          meta["unit"],
                 "current price": round(current, 2),
-                "INR price (Latur)": inr_price if inr_price else "—",
+                "INR spot equiv.": inr_price if inr_price else "—",
                 "day change %":  round((current / prev - 1) * 100, 2),
                 "% from 5Y high": round((current / ath - 1) * 100, 2),
             })
@@ -2992,40 +3082,44 @@ def get_commodity_data():
     return results
 
 MF_SCHEMES = {
-    # Large Cap - Direct Growth
-    120503: ("Axis Bluechip Fund",                  "Large Cap"),
-    119598: ("HDFC Top 100 Fund",                   "Large Cap"),
-    120586: ("ICICI Pru Bluechip Fund",             "Large Cap"),
-    119286: ("SBI Bluechip Fund",                   "Large Cap"),
-    118989: ("Mirae Asset Large Cap Fund",          "Large Cap"),
-    122639: ("Nippon India Large Cap Fund",         "Large Cap"),
+    # Large Cap - Direct Growth (verified against api.mfapi.in)
+    120465: ("Axis Large Cap Fund (Bluechip)",      "Large Cap"),
+    119018: ("HDFC Large Cap Fund (Top 100)",       "Large Cap"),
+    120586: ("ICICI Pru Large Cap Fund (Bluechip)", "Large Cap"),
+    119598: ("SBI Large Cap Fund (Bluechip)",       "Large Cap"),
+    118825: ("Mirae Asset Large Cap Fund",          "Large Cap"),
+    118632: ("Nippon India Large Cap Fund",         "Large Cap"),
     # Flexi Cap - Direct Growth
-    125354: ("Parag Parikh Flexi Cap Fund",         "Flexi Cap"),
-    100170: ("HDFC Flexi Cap Fund",                 "Flexi Cap"),
-    120505: ("Axis Focused 25 Fund",                "Flexi Cap"),
-    118778: ("Motilal Oswal Flexi Cap Fund",        "Flexi Cap"),
+    122639: ("Parag Parikh Flexi Cap Fund",         "Flexi Cap"),
+    118955: ("HDFC Flexi Cap Fund",                 "Flexi Cap"),
+    120468: ("Axis Focused Fund",                   "Flexi Cap"),
+    129046: ("Motilal Oswal Flexi Cap Fund",        "Flexi Cap"),
     # Mid Cap - Direct Growth
-    119551: ("HDFC Mid-Cap Opportunities",          "Mid Cap"),
-    120594: ("ICICI Pru Midcap Fund",               "Mid Cap"),
-    120829: ("Axis Midcap Fund",                    "Mid Cap"),
-    120847: ("Kotak Emerging Equity Fund",          "Mid Cap"),
+    118989: ("HDFC Mid Cap Fund",                   "Mid Cap"),
+    120381: ("ICICI Pru Mid Cap Fund",              "Mid Cap"),
+    120505: ("Axis Midcap Fund",                    "Mid Cap"),
+    119775: ("Kotak Mid Cap Fund",                  "Mid Cap"),
     # Small Cap - Direct Growth
-    120828: ("Axis Small Cap Fund",                 "Small Cap"),
-    125497: ("Nippon India Small Cap Fund",         "Small Cap"),
-    119605: ("HDFC Small Cap Fund",                 "Small Cap"),
-    125959: ("Quant Small Cap Fund",                "Small Cap"),
+    125354: ("Axis Small Cap Fund",                 "Small Cap"),
+    118778: ("Nippon India Small Cap Fund",         "Small Cap"),
+    130503: ("HDFC Small Cap Fund",                 "Small Cap"),
+    120828: ("Quant Small Cap Fund",                "Small Cap"),
     # Index - Direct Growth
     120716: ("UTI Nifty 50 Index Fund",             "Index"),
-    148627: ("Motilal Oswal Nifty 50 Index Fund",   "Index"),
+    147794: ("Motilal Oswal Nifty 50 Index Fund",   "Index"),
     # Hybrid - Direct Growth
-    125170: ("HDFC Balanced Advantage Fund",        "Hybrid"),
-    119775: ("ICICI Pru Balanced Advantage Fund",   "Hybrid"),
+    118968: ("HDFC Balanced Advantage Fund",        "Hybrid"),
+    120377: ("ICICI Pru Balanced Advantage Fund",   "Hybrid"),
 }
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_top_mutual_funds():
     import requests
+    from datetime import datetime, timezone, timedelta
     from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    max_stale_days = 14
+    today_ist = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
 
     def fetch_fund(scheme_code, name, category):
         try:
@@ -3037,6 +3131,11 @@ def get_top_mutual_funds():
                 return None
             data = resp.json().get("data", [])
             if len(data) < 22:
+                return None
+
+            # Reject stale/discontinued funds
+            latest_dt = datetime.strptime(data[0]["date"], "%d-%m-%Y").date()
+            if (today_ist - latest_dt).days > max_stale_days:
                 return None
 
             def nav(i):
@@ -3071,7 +3170,7 @@ def get_top_mutual_funds():
             if res:
                 results.append(res)
 
-    results.sort(key=lambda x: x.get("weekly %") or 0, reverse=True)
+    results.sort(key=lambda x: (x.get("weekly %") is not None, x.get("weekly %") or 0), reverse=True)
     for i, r in enumerate(results):
         r["sr. no."] = i + 1
     return results
@@ -3186,7 +3285,7 @@ def get_extended_commodity_data():
                 "commodity":  name,
                 "unit":       meta["unit"],
                 "price":      round(c, 2),
-                "INR price (Latur)": inr_price if inr_price else "—",
+                "INR spot equiv.": inr_price if inr_price else "—",
                 "day %":      _p(1),
                 "week %":     _p(5),
                 "month %":    _p(21),
@@ -3869,6 +3968,7 @@ def run_dashboard():
         us_sp_lvl  = "—"; us_nasdaq_lvl = "—"; us_dow_lvl = "—"; us_vix_lvl = "—"
         us_rsi_lvl = "—"; us_ath_lvl = "—"; us_tnx_lvl = "—"
         fw_biggest_val = 0.0
+        fw_val_html = "—"
         fw_card_bg = "rgba(244,63,94,.08)"
         fw_card_border = "rgba(244,63,94,.25)"
         fw_card_tc = "#fb7185"
@@ -3884,7 +3984,13 @@ def run_dashboard():
             nifty_ath  = levels.get("NIFTY % to ATH", "N/A")
             _pe        = get_nifty50_pe()
             if _pe:
-                nifty_pe = f"{_pe:.2f}<div style='font-size:11px;font-weight:500;color:#fbbf24;margin-top:2px;'>Fair (5Y Avg ~21)</div>"
+                if _pe < 19:
+                    _pe_lbl, _pe_col = "Cheap (5Y Avg ~21)", "#00e676"
+                elif _pe <= 23:
+                    _pe_lbl, _pe_col = "Fair (5Y Avg ~21)", "#fbbf24"
+                else:
+                    _pe_lbl, _pe_col = "Expensive (5Y Avg ~21)", "#ff5252"
+                nifty_pe = f"{_pe:.2f}<div style='font-size:11px;font-weight:500;color:{_pe_col};margin-top:2px;'>{_pe_lbl}</div>"
             else:
                 nifty_pe = "N/A"
             
@@ -3918,28 +4024,38 @@ def run_dashboard():
             us_tnx_lvl    = us_levels.get("10Y YIELD", "N/A")
 
             fedwatch_sec     = get_cme_fedwatch_data()
-            fw_biggest       = fedwatch_sec.get("biggest", "Hike")
-            fw_biggest_val   = fedwatch_sec.get("biggest_val", 0.0)
-            fw_target        = fedwatch_sec.get("target_range", "3.75% - 4.00%")
+            if fedwatch_sec:
+                fw_biggest       = fedwatch_sec.get("biggest", "No Change")
+                fw_biggest_val   = fedwatch_sec.get("biggest_val", 0.0)
+                fw_target        = fedwatch_sec.get("target_range", "—")
+                fw_meeting       = fedwatch_sec.get("meeting", "")
+                fw_val_html      = f"{fw_biggest_val:.1f}%"
 
-            if fw_biggest == "Hike":
-                fw_card_bg = "rgba(244,63,94,.10)"
-                fw_card_border = "rgba(244,63,94,.35)"
-                fw_card_tc = "#fb7185"
-                fw_card_tag = "👑 Rate Hike (+25 bps)"
-                fw_card_tag_color = "#f87171"
-            elif fw_biggest == "Ease":
-                fw_card_bg = "rgba(16,185,129,.10)"
-                fw_card_border = "rgba(16,185,129,.35)"
-                fw_card_tc = "#34d399"
-                fw_card_tag = "👑 Rate Cut (-25 bps)"
-                fw_card_tag_color = "#34d399"
+                if fw_biggest == "Hike":
+                    fw_card_bg = "rgba(244,63,94,.10)"
+                    fw_card_border = "rgba(244,63,94,.35)"
+                    fw_card_tc = "#fb7185"
+                    fw_card_tag = f"👑 Rate Hike ({fw_meeting})" if fw_meeting else "👑 Rate Hike (+25 bps)"
+                    fw_card_tag_color = "#f87171"
+                elif fw_biggest == "Ease":
+                    fw_card_bg = "rgba(16,185,129,.10)"
+                    fw_card_border = "rgba(16,185,129,.35)"
+                    fw_card_tc = "#34d399"
+                    fw_card_tag = f"👑 Rate Cut ({fw_meeting})" if fw_meeting else "👑 Rate Cut (-25 bps)"
+                    fw_card_tag_color = "#34d399"
+                else:
+                    fw_card_bg = "rgba(245,158,11,.10)"
+                    fw_card_border = "rgba(245,158,11,.35)"
+                    fw_card_tc = "#fbbf24"
+                    fw_card_tag = f"👑 Hold {fw_target} ({fw_meeting})" if fw_meeting else f"👑 Pause ({fw_target})"
+                    fw_card_tag_color = "#fbbf24"
             else:
-                fw_card_bg = "rgba(245,158,11,.10)"
-                fw_card_border = "rgba(245,158,11,.35)"
-                fw_card_tc = "#fbbf24"
-                fw_card_tag = f"👑 Pause ({fw_target})"
-                fw_card_tag_color = "#fbbf24"
+                fw_val_html = "N/A"
+                fw_card_bg = "rgba(148,163,184,.08)"
+                fw_card_border = "rgba(148,163,184,.25)"
+                fw_card_tc = "#94a3b8"
+                fw_card_tag = "Live data unavailable"
+                fw_card_tag_color = "#94a3b8"
 
         fii_pos    = fii_val is not None and fii_val >= 0
         dii_pos    = dii_val is not None and dii_val >= 0
@@ -4013,7 +4129,7 @@ def run_dashboard():
             <div style="background:{fw_card_bg};border:1px solid {fw_card_border};
                         border-radius:14px;padding:14px 10px;text-align:center;position:relative;">
                 <div style="font-size:11px;color:{fw_card_tc};font-weight:700;letter-spacing:1px;margin-bottom:5px;">CME FEDWATCH</div>
-                <div style="font-size:22px;font-weight:800;color:#fff;">{fw_biggest_val:.1f}%</div>
+                <div style="font-size:22px;font-weight:800;color:#fff;">{fw_val_html}</div>
                 <div style="font-size:11px;font-weight:700;color:{fw_card_tag_color};margin-top:2px;">{fw_card_tag}</div>
             </div>
             <div style="background:rgba(99,102,241,.08);border:1px solid rgba(99,102,241,.25);
@@ -4056,15 +4172,20 @@ def run_dashboard():
             s_data = get_sector_data()
             if "NIFTY 50" in s_data:
                 nifty = s_data["NIFTY 50"]
+                def _alpha(a, b):
+                    return round(a - b, 2) if (a is not None and b is not None) else None
+
                 results = []
                 for s, v in s_data.items():
                     if s == "NIFTY 50": continue
-                    d_a = round(v["Daily"] - nifty["Daily"], 2)
-                    w_a = round(v["Weekly"] - nifty["Weekly"], 2)
-                    m_a = round(v["Monthly"] - nifty["Monthly"], 2)
-                    q_a = round(v["Quarterly"] - nifty["Quarterly"], 2)
-                    y_a = round(v["Yearly"] - nifty["Yearly"], 2)
-                    if w_a >= 5:
+                    d_a = _alpha(v.get("Daily"), nifty.get("Daily"))
+                    w_a = _alpha(v.get("Weekly"), nifty.get("Weekly"))
+                    m_a = _alpha(v.get("Monthly"), nifty.get("Monthly"))
+                    q_a = _alpha(v.get("Quarterly"), nifty.get("Quarterly"))
+                    y_a = _alpha(v.get("Yearly"), nifty.get("Yearly"))
+                    if w_a is None:
+                        ins = "Weekly return unavailable."
+                    elif w_a >= 5:
                         ins = "Dominating weekly alpha; stellar outperformance."
                     elif w_a >= 2:
                         ins = "Strong positive momentum vs benchmark."
@@ -4093,8 +4214,9 @@ def run_dashboard():
                 df_sectors = pd.DataFrame(results)
 
                 cols_sector = ["Sr.No.", "stock", "daily", "weekly", "monthly", "quarterly", "yearly", "insight"]
-                out_week = df_sectors[df_sectors["weekly"] > 0].sort_values("weekly", ascending=False).copy()
-                under_week = df_sectors[df_sectors["weekly"] <= 0].sort_values("weekly").copy()
+                valid_w = df_sectors[df_sectors["weekly"].notna()]
+                out_week = valid_w[valid_w["weekly"] > 0].sort_values("weekly", ascending=False).copy()
+                under_week = valid_w[valid_w["weekly"] <= 0].sort_values("weekly").copy()
 
                 out_week.insert(0, "Sr.No.", range(1, len(out_week) + 1))
                 under_week.insert(0, "Sr.No.", range(1, len(under_week) + 1))
@@ -4169,11 +4291,12 @@ def run_dashboard():
                     col_indices, col_fii_stake = st.columns(2)
 
                     with col_indices:
-                        _section("All Indian Indices", "📊", f"Sorted by weekly return{nse_as_of}")
+                        _section("All Indian Indices", "📊", f"Sorted by weekly return{nse_as_of} · '-' = unavailable on source")
                         all_indices_list = []
                         for name, v in s_data.items():
-                            weekly_val = v["Weekly"]
-                            if weekly_val >= 3: idx_remark = "Strong bullish trend leading the market."
+                            weekly_val = v.get("Weekly")
+                            if weekly_val is None: idx_remark = "Weekly return unavailable."
+                            elif weekly_val >= 3: idx_remark = "Strong bullish trend leading the market."
                             elif weekly_val >= 0.5: idx_remark = "Steady positive momentum."
                             elif weekly_val >= -1.0: idx_remark = "Flat/consolidating."
                             elif weekly_val >= -3.0: idx_remark = "Healthy correction."
@@ -4181,15 +4304,15 @@ def run_dashboard():
 
                             all_indices_list.append({
                                 "index name": name,
-                                "daily returns %": round(v["Daily"], 2),
-                                "weekly returns %": round(v["Weekly"], 2),
-                                "monthly returns %": round(v["Monthly"], 2),
-                                "quarterly returns %": round(v["Quarterly"], 2),
-                                "yearly returns %": round(v["Yearly"], 2),
+                                "daily returns %": round(v["Daily"], 2) if v.get("Daily") is not None else None,
+                                "weekly returns %": round(weekly_val, 2) if weekly_val is not None else None,
+                                "monthly returns %": round(v["Monthly"], 2) if v.get("Monthly") is not None else None,
+                                "quarterly returns %": round(v["Quarterly"], 2) if v.get("Quarterly") is not None else None,
+                                "yearly returns %": round(v["Yearly"], 2) if v.get("Yearly") is not None else None,
                                 "remark for insights": idx_remark
                             })
 
-                        all_indices_list = sorted(all_indices_list, key=lambda x: x["weekly returns %"], reverse=True)
+                        all_indices_list = sorted(all_indices_list, key=lambda x: (x["weekly returns %"] is not None, x["weekly returns %"] or 0), reverse=True)
                         for i, r in enumerate(all_indices_list): r["sr. no."] = i + 1
                         df_all_indices = pd.DataFrame(all_indices_list)
                         cols_all = ["sr. no.", "index name", "daily returns %", "weekly returns %",
@@ -4303,7 +4426,7 @@ def run_dashboard():
                             df_overall["Sr.No."] = df_overall["sr. no."]
                         elif "Sr.No." not in df_overall.columns:
                             df_overall.insert(0, "Sr.No.", range(1, len(df_overall) + 1))
-                        cols_overall = ["Sr.No.", "stock", "daily", "weekly", "monthly", "quarterly", "yearly", "EPS QoQ %", "EPS YoY %", "insight"]
+                        cols_overall = ["Sr.No.", "stock", "daily", "weekly", "monthly", "quarterly", "yearly", "Qtr EPS YoY %", "EPS YoY %", "insight"]
                         st.dataframe(_color_pct(df_overall[cols_overall]), width="stretch", hide_index=True)
                     else:
                         st.info("Overall constituent tracking unavailable.")
@@ -4322,13 +4445,13 @@ def run_dashboard():
                         st.info("Mutual fund data unavailable. Check internet connectivity to api.mfapi.in.")
 
                     st.divider()
-                    _section("Commodities", "🛢", "Global Benchmarks & Domestic Reference Prices")
+                    _section("Commodities", "🛢", "Global Benchmarks · INR spot equiv. excludes import duty/GST")
                     with _spinner("Fetching commodity prices..."):
                         commodity_data = get_commodity_data()
                     if commodity_data:
                         df_comm = pd.DataFrame(commodity_data)
                         st.dataframe(
-                            df_comm[["commodity", "unit", "current price", "INR price (Latur)", "day change %", "% from 5Y high"]],
+                            df_comm[["commodity", "unit", "current price", "INR spot equiv.", "day change %", "% from 5Y high"]],
                             width="stretch", hide_index=True
                         )
                     else:
@@ -4576,11 +4699,11 @@ def run_dashboard():
                 with _spinner("Fetching commodity prices..."):
                     ext_comm = get_extended_commodity_data()
                 if ext_comm:
-                    st.caption("Gold & Silver: INR price = MCX spot rate (Latur local market reference). "
+                    st.caption("Gold & Silver: INR spot equiv. = global spot × USD/INR (excludes import duty, GST & local premiums). "
                                "1 troy oz = 31.1035g · USD/INR fetched live.")
                     st.dataframe(
                         _color_pct(pd.DataFrame(ext_comm)[["commodity", "unit", "price",
-                                                "INR price (Latur)", "day %",
+                                                "INR spot equiv.", "day %",
                                                 "week %", "month %", "quarter %", "yearly %",
                                                 "% from 5Y high", "insight"]]),
                         width="stretch", hide_index=True,
