@@ -25,7 +25,6 @@ HEADERS = {
 SCREENER_SYMBOL_MAP = {
     "M&M": "M&M",
     "BAJAJ-AUTO": "BAJAJ-AUTO",
-    "TATAMOTORS": "TMCV",
     "LTIM": "540005",
     "AMARARAJA": "ARE&M",
 }
@@ -57,8 +56,24 @@ def parse_fii_from_table(table):
                 return values[-1], values[-2]
     return None, None
 
+def parse_market_cap(soup):
+    """Extract market cap (in Cr) from Screener's top-ratios list, or 0.0 if missing."""
+    ul = soup.find("ul", {"id": "top-ratios"})
+    if not ul:
+        return 0.0
+    for li in ul.find_all("li"):
+        name_el = li.find("span", {"class": "name"})
+        if name_el and "market cap" in name_el.get_text(strip=True).lower():
+            num_el = li.find("span", {"class": "number"})
+            if num_el:
+                try:
+                    return float(num_el.get_text(strip=True).replace(",", ""))
+                except ValueError:
+                    return 0.0
+    return 0.0
+
 def fetch_fii(nse_symbol):
-    """Fetch FII data for one symbol; creates its own session (thread-safe)."""
+    """Fetch (latest_fii, prev_fii, market_cap_cr) for one symbol; thread-safe."""
     session = make_session()
     slug = SCREENER_SYMBOL_MAP.get(nse_symbol, nse_symbol)
     for variant in ["consolidated", ""]:
@@ -74,6 +89,7 @@ def fetch_fii(nse_symbol):
                     break
                 resp.raise_for_status()
                 soup = BeautifulSoup(resp.text, "html.parser")
+                mcap = parse_market_cap(soup)
                 section = soup.find("section", {"id": "shareholding"})
                 if not section:
                     break
@@ -82,10 +98,10 @@ def fetch_fii(nse_symbol):
                     break
                 latest, prev = parse_fii_from_table(table)
                 if latest is not None and prev is not None:
-                    return latest, prev
+                    return latest, prev, mcap
             except Exception:
                 time.sleep(0.5)
-    return None, None
+    return None, None, 0.0
 
 def scrape_fii_screens():
     """Scrape public Screener.in screens containing FII stake changes."""
@@ -166,23 +182,23 @@ def scrape_fii_screens():
                         except ValueError:
                             pass
 
-                    if chg is not None and chg != 0:
+                    if chg is not None and chg != 0 and fii is not None:
                         existing = all_found.get(slug)
-                        if existing is None or (fii is not None and not existing.get("has_fii")):
-                            curr_fii = fii if fii is not None else 0.0
-                            prev_fii = round(curr_fii - chg, 2)
-                            best_mcap = mcap if mcap > 0 else (existing.get("market_cap", 0.0) if existing else 0.0)
-                            all_found[slug] = {
-                                "company": slug,
-                                "name": comp_name,
-                                "market_cap": best_mcap,
-                                "current_fii": curr_fii,
-                                "prev_fii": prev_fii,
-                                "change": chg,
-                                "has_fii": fii is not None,
-                            }
-                        elif existing is not None and mcap > 0 and existing.get("market_cap", 0.0) == 0.0:
-                            existing["market_cap"] = mcap
+                        prev_fii = round(fii - chg, 2)
+                        if prev_fii < 0:
+                            continue
+                        best_mcap = mcap if mcap > 0 else (existing.get("market_cap", 0.0) if existing else 0.0)
+                        all_found[slug] = {
+                            "company": slug,
+                            "name": comp_name,
+                            "market_cap": best_mcap,
+                            "current_fii": fii,
+                            "prev_fii": prev_fii,
+                            "change": chg,
+                            "has_fii": True,
+                        }
+                    elif chg is not None and chg != 0 and slug in all_found and mcap > 0 and all_found[slug].get("market_cap", 0.0) == 0.0:
+                        all_found[slug]["market_cap"] = mcap
                 page += 1
             except Exception as e:
                 print(f"  Warning on {name} p.{page}: {e}")
@@ -201,7 +217,7 @@ def main():
     priority_tickers = [
         "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "BHARTIARTL", "SBIN", "INFY",
         "LICI", "ITC", "HINDUNILVR", "LT", "BAJFINANCE", "HCLTECH", "MARUTI",
-        "SUNPHARMA", "ADANIENT", "KOTAKBANK", "TITAN", "ONGC", "TATAMOTORS",
+        "SUNPHARMA", "ADANIENT", "KOTAKBANK", "TITAN", "ONGC", "TMPV", "TMCV",
         "NTPC", "AXISBANK", "POWERGRID", "M&M", "ULTRACEMCO", "ASIANPAINT",
         "BAJAJFINSV", "WIPRO", "NESTLEIND", "TECHM", "BAJAJ-AUTO", "SHRIRAMFIN",
         "IDFCFIRSTB", "BANKBARODA", "PNB", "FEDERALBNK", "CANBK", "UNIONBANK",
@@ -214,11 +230,11 @@ def main():
         for f in as_completed(futs):
             sym = futs[f]
             try:
-                latest, prev = f.result()
+                latest, prev, fetched_mcap = f.result()
                 if latest is not None and prev is not None:
                     chg = round(latest - prev, 2)
                     if chg != 0:
-                        mcap = found_data.get(sym, {}).get("market_cap", 0.0)
+                        mcap = found_data.get(sym, {}).get("market_cap", 0.0) or fetched_mcap
                         comp_name = found_data.get(sym, {}).get("name", sym)
                         found_data[sym] = {
                             "company": sym,
@@ -227,6 +243,7 @@ def main():
                             "current_fii": round(latest, 2),
                             "prev_fii": round(prev, 2),
                             "change": chg,
+                            "has_fii": True,
                         }
             except Exception:
                 pass
