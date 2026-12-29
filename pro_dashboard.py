@@ -3941,8 +3941,9 @@ def run_dashboard():
             st.cache_data.clear()
             st.rerun()
 
-    tab1, tab10, tab_usa, tab4, tab5, tab6, tab3, tab7, tab8, tab9, tab2, tab_bb_cnbc = st.tabs([
+    tab1, tab_custom, tab10, tab_usa, tab4, tab5, tab6, tab3, tab7, tab8, tab9, tab2, tab_bb_cnbc = st.tabs([
         "🏭  Sectors",
+        "📐  Custom Indices",
         "🚀 Dhamala",
         "🇺🇸 USA",
         "📰  News & Macro",
@@ -5190,6 +5191,15 @@ def run_dashboard():
                             st.markdown("\n".join(lines))
                     else:
                         st.info(f"No CNBC {sec_title.lower()} items available right now.")
+
+    # --- TAB: Custom Indices (300 NSE Model A Production v2.0) ---
+    with tab_custom:
+        @st.fragment
+        def _render_custom_indices_fragment():
+            from custom_indices_ui import render_custom_indices_tab
+            render_custom_indices_tab()
+
+        _render_custom_indices_fragment()
 
 if __name__ == "__main__":
     run_dashboard()

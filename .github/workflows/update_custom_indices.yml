@@ -1,0 +1,48 @@
+name: Update 300 Custom Indices (Model A)
+
+on:
+  schedule:
+    - cron: '0 11 * * 1-5'  # 4:30 PM IST (11:00 AM UTC), Monday–Friday (post NSE close)
+  workflow_dispatch:
+    inputs:
+      force_rebalance:
+        description: 'Force a full Model A Quarterly Rebalance (Pillar 7 divisor reset)'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  update-custom-indices:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy feedparser requests beautifulsoup4 lxml
+
+      - name: Run daily Custom Indices update (auto-rebalances on quarter-end)
+        env:
+          FORCE_REBALANCE: ${{ inputs.force_rebalance }}
+        run: |
+          if [ "$FORCE_REBALANCE" = "true" ]; then
+            python scripts/update_custom_indices.py --rebalance
+          else
+            python scripts/update_custom_indices.py
+          fi
+
+      - name: Commit and push updated data
+        run: |
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
+          git add data/custom_indices_data.json data/custom_indices_rebalance_state.json
+          git diff --staged --quiet || git commit -m "chore(custom-indices): daily post-market Model A update [skip ci]"
+          git push
